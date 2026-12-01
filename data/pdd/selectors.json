@@ -1,0 +1,14 @@
+{
+  "messageListSelectors": ["#msgListContainer > ul.msg-list", "ul.msg-list"],
+  "rowSelectors": ["li.onemsg"],
+  "inboundSelectors": [".buyer-item"],
+  "outboundSelectors": [".cs-item"],
+  "textSelectors": [".msg-content-box"],
+  "convHeaderSelectors": [".chat-item-box.active .nickname-span"],
+  "conversationListSelectors": [".chat-list-box"],
+  "activeConvSelectors": [".chat-item-box.active"],
+  "pendingConvSelectors": ["ul.five-minute .chat-item-box"],
+  "composerSelectors": ["textarea#replyTextarea"],
+  "sendButtonSelectors": [".reply-footer .send-btn"],
+  "strictList": ["true"]
+}

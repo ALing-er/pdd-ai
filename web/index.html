@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>拼多多客服伴侣 Copilot 工作台</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="pdd-tag">拼多多伴侣</span>
+      <span class="brand-title" id="shopTitle">小满衣橱 · 客服 Copilot</span>
+      <span class="badge" id="modeBadge">检测中...</span>
+    </div>
+    <div class="topbar-right">
+      <div class="companion-controls">
+        <button id="toggleTopmostBtn" class="btn-topbar" title="固定在屏幕最上方，点击其他窗口也不会被遮挡">📍 窗口置顶</button>
+        <button id="toggleCompanionBtn" class="btn-topbar" title="切换窄屏侧边栏模式，方便贴在拼多多商家版旁边使用">📌 窄屏侧边栏</button>
+        <button id="popupCompanionBtn" class="btn-topbar" title="弹出 440×860 独立伴侣小窗，贴靠拼多多客服窗口">🪟 弹出伴侣小窗</button>
+      </div>
+      <nav class="tabs">
+        <button class="tab-btn active" data-tab="copilot">伴侣工作台</button>
+        <button class="tab-btn" data-tab="analytics">运营看板</button>
+        <button class="tab-btn" data-tab="kb">知识库管理</button>
+        <button class="tab-btn" data-tab="live">实时接待</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Global Human-Handoff Alert Banner (visible across all tabs) -->
+    <div id="handoffAlertBar" class="handoff-alert-bar hidden">
+      <div class="handoff-alert-head">
+        <span class="handoff-alert-title" id="handoffAlertTitle">🔔 有买家请求人工接待！</span>
+        <div class="inline-btns">
+          <button id="enableNotifyBtn" class="btn small hidden" title="开启桌面弹窗提醒">开启提醒</button>
+          <button id="goLiveFromAlertBtn" class="btn small">查看实时接待</button>
+        </div>
+      </div>
+      <div id="handoffAlertList" class="handoff-alert-list"></div>
+    </div>
+
+    <!-- Tab 1: Copilot Workbench -->
+    <section id="tab-copilot" class="tab-panel active">
+      <!-- Pinduoduo 3-Minute SLA Timer Bar -->
+      <div id="pddSlaBar" class="sla-bar sla-idle">
+        <div class="sla-left">
+          <span class="sla-dot"></span>
+          <span class="sla-title">拼多多 3 分钟回复率 SLA</span>
+          <strong id="slaClock" class="sla-clock">03:00</strong>
+          <span id="slaStatusText" class="sla-status">待机中（粘贴买家消息自动开始倒计时）</span>
+        </div>
+        <div class="sla-actions">
+          <span class="sla-stat">本轮达标：<strong id="slaMetCount">0</strong>/<strong id="slaTotalCount">0</strong></span>
+          <button id="slaQuickReplyBtn" class="btn small warn-btn" title="复制应急首响话术并稳住3分钟回复率">⚡ 复制应急首响</button>
+          <button id="slaStartBtn" class="btn small">▶ 开始计时</button>
+          <button id="slaResetBtn" class="btn small">↺ 重置</button>
+        </div>
+      </div>
+
+      <div class="grid-2" id="copilotGrid">
+        <div class="card">
+          <div class="row-between">
+            <h2>买家咨询输入</h2>
+            <div class="inline-btns">
+              <button id="pasteAndGenBtn" class="btn pdd-primary small-pad" title="快捷键 Alt+V：从剪贴板读取拼多多买家提问并立即生成话术">📋 粘贴剪贴板并生成</button>
+              <button id="clearInputBtn" class="btn small">清空</button>
+            </div>
+          </div>
+
+          <div class="quick-scenarios">
+            <span class="hint-inline">快捷场景：</span>
+            <button class="chip-btn" data-pid="PDD_1001" data-msg="162 110斤喜欢宽松穿什么码？">尺码推荐</button>
+            <button class="chip-btn" data-pid="PDD_1002" data-msg="袖子破损少发一件，我要申请仅退款！">仅退款SOP</button>
+            <button class="chip-btn" data-pid="PDD_1003" data-msg="能加个微信发实拍图顺便私下转我优惠吗？">站外导流红线</button>
+            <button class="chip-btn" data-pid="PDD_1009" data-msg="支持先用后付吗？这件羽绒服有什么券？">先用后付+专属券</button>
+            <button class="chip-btn" data-pid="PDD_1004" data-msg="双十一满100减40活动现在还能用吗？">过期活动过滤</button>
+          </div>
+
+          <div class="form-group">
+            <label for="productSelect">当前咨询商品</label>
+            <select id="productSelect">
+              <option value="">（通用规则 / 未绑定具体商品）</option>
+            </select>
+          </div>
+
+          <details class="history-collapse" id="historyCollapse">
+            <summary>多轮上下文历史（可选，点击展开）</summary>
+            <div class="form-group mt-8">
+              <textarea id="historyInput" rows="3" placeholder="每行格式：买家: xxx 或 客服: xxx&#10;例如：买家: 这件裙子有弹性吗？"></textarea>
+            </div>
+          </details>
+
+          <div class="form-group mt-8">
+            <label for="buyerMessage">买家最新提问（Ctrl+Enter 快速生成）</label>
+            <textarea id="buyerMessage" rows="3" placeholder="从拼多多商家版 Ctrl+C 复制买家原话后，点上方「粘贴剪贴板并生成」或直接粘贴此处..."></textarea>
+          </div>
+
+          <div class="row-actions">
+            <label class="inline-label">
+              检索模式
+              <select id="retrievalMode">
+                <option value="hybrid">混合检索 (BM25+向量)</option>
+                <option value="bm25">仅关键词 (BM25)</option>
+                <option value="vector">仅向量 (TF-IDF)</option>
+              </select>
+            </label>
+            <button id="generateBtn" class="btn primary">生成合规话术</button>
+          </div>
+
+          <div class="history-box companion-hide">
+            <h3>最近辅助记录</h3>
+            <ul id="recentSessionsList" class="session-list"></ul>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Copilot 决策 · 拼多多红线校验 · 话术草稿</h2>
+          <div id="emptyResult" class="muted-box">在左侧粘贴拼多多买家提问（或点击「粘贴剪贴板并生成」），系统将实时输出尺码推荐、合规话术、拼多多防封红线校验及引用依据。</div>
+          <div id="resultPanel" class="hidden">
+            <div id="handoffBanner" class="alert-danger hidden"></div>
+            <div id="pddSopBox" class="sop-box hidden"></div>
+
+            <div class="meta-row">
+              <span class="pill">意图：<strong id="resIntent">-</strong></span>
+              <span class="pill">置信度：<strong id="resConfidence">-</strong></span>
+              <span class="pill">耗时：<strong id="resLatency">-</strong> ms</span>
+              <span class="pill">模式：<strong id="resMode">-</strong></span>
+            </div>
+            <div class="sub-info companion-hide" id="resRewritten"></div>
+
+            <div id="sizeRecoBox" class="info-box hidden"></div>
+            <div id="guardrailBox" class="alert-warn hidden"></div>
+
+            <div class="form-group">
+              <label for="replyDraft">推荐话术草稿（支持手动微调，复制前自动再过拼多多红线校验）</label>
+              <textarea id="replyDraft" rows="5"></textarea>
+            </div>
+
+            <div class="row-actions">
+              <button id="copyAdoptBtn" class="btn pdd-primary">✅ 校验红线并复制采纳</button>
+              <button id="saveEditBtn" class="btn secondary">💾 保存修改并沉淀QA</button>
+              <button id="rejectBtn" class="btn danger-outline">标为知识盲区</button>
+            </div>
+
+            <div class="feedback-bar companion-hide">
+              <span>草稿评分：</span>
+              <select id="feedbackRating">
+                <option value="5">5分 - 非常准确可直接发</option>
+                <option value="4">4分 - 较好，略微润色</option>
+                <option value="3">3分 - 一般</option>
+                <option value="2">2分 - 偏差较大</option>
+                <option value="1">1分 - 完全不可用/幻觉</option>
+              </select>
+              <input id="feedbackNote" type="text" placeholder="差评/修改原因备注（可选）" />
+              <button id="feedbackBtn" class="btn small">提交反馈</button>
+            </div>
+
+            <details class="citations-box" open id="citationsCollapse">
+              <summary class="citations-summary">检索引用依据（Citations）</summary>
+              <div id="citationsList" class="mt-8"></div>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Analytics -->
+    <section id="tab-analytics" class="tab-panel">
+      <div class="kpi-grid">
+        <div class="kpi-card"><div class="kpi-label">总辅助接待量</div><div class="kpi-val" id="kpiTotal">0</div></div>
+        <div class="kpi-card"><div class="kpi-label">AI 直接采纳率</div><div class="kpi-val" id="kpiDirectAdopt">0%</div></div>
+        <div class="kpi-card"><div class="kpi-label">可用采纳率(含微调)</div><div class="kpi-val" id="kpiUsableAdopt">0%</div></div>
+        <div class="kpi-card"><div class="kpi-label">人工介入预警率</div><div class="kpi-val" id="kpiHandoff">0%</div></div>
+        <div class="kpi-card"><div class="kpi-label">平均生成耗时</div><div class="kpi-val" id="kpiLatency">0 ms</div></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>高频咨询意图分布</h2>
+          <div id="intentChart"></div>
+        </div>
+        <div class="card">
+          <h2>低分反馈与差评归因</h2>
+          <div id="lowFeedbackList" class="table-wrap"></div>
+        </div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="row-between">
+          <h2>知识盲区与高频人工改写问题（可一键补充自定义回复）</h2>
+          <button id="refreshAnalyticsBtn" class="btn small">刷新看板</button>
+        </div>
+
+        <div id="blindSpotEditor" class="info-box hidden mt-8">
+          <div class="row-between">
+            <strong>✏️ 为盲区问题设置自定义标准回复（下次命中优先直接输出）</strong>
+            <button id="closeBlindEditorBtn" class="btn small">取消</button>
+          </div>
+          <div class="form-group mt-8">
+            <label for="bsTriggerInput">触发问题 / 关键词（多个词用 | 隔开，如：退款|怎么退款）</label>
+            <input id="bsTriggerInput" type="text" />
+          </div>
+          <div class="form-group">
+            <label for="bsScopeInput">生效范围（global 为全店通用，或 product:商品ID 仅对该商品生效）</label>
+            <input id="bsScopeInput" type="text" value="global" />
+          </div>
+          <div class="form-group">
+            <label for="bsReplyInput">自定义回复话术</label>
+            <textarea id="bsReplyInput" rows="3" placeholder="填写你希望系统下次直接给出的标准回复..."></textarea>
+          </div>
+          <button id="saveBlindCustomBtn" class="btn pdd-primary">保存为自定义回复并标记已处理</button>
+        </div>
+
+        <div id="blindSpotsList" class="table-wrap mt-8"></div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Knowledge Base -->
+    <section id="tab-kb" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>批量导入真实商品 CSV</h2>
+          <p class="hint">表头支持：<code>product_id,name,category,price,promo_price,material,fit_type,elasticity,thickness,care_guide,ship_from,ship_time,support_7d_return,has_freight_insurance,skus</code></p>
+          <textarea id="csvInput" rows="7" placeholder="粘贴真实导出的商品 CSV 内容..."></textarea>
+          <div class="row-actions">
+            <button id="importCsvBtn" class="btn primary">导入商品 CSV</button>
+            <button id="reloadKbBtn" class="btn secondary">重载磁盘 data/kb</button>
+          </div>
+          <div id="kbImportMsg" class="sub-info"></div>
+
+          <h3 class="mt-16">当前已入库商品（<span id="productCount">0</span>）</h3>
+          <div id="productTable" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <h2>新增自定义回复 / 政策知识切片</h2>
+          <div class="form-group">
+            <label for="kbCategory">规则类型</label>
+            <select id="kbCategory">
+              <option value="custom_reply">精准自定义回复（命中关键词直接按我写的回复）</option>
+              <option value="qa">问答参考知识（供 AI 检索参考并润色）</option>
+              <option value="policy">通用政策规则（供 AI 检索参考）</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="kbScope">作用域</label>
+            <input id="kbScope" type="text" value="global" placeholder="global 或 product:商品ID" />
+          </div>
+          <div class="form-group">
+            <label for="kbTitle">触发关键词 / 知识标题（自定义回复可用 | 填多个触发词，如：退款|怎么退）</label>
+            <input id="kbTitle" type="text" placeholder="例如：退款|怎么退款|退钱" />
+          </div>
+          <div class="form-group">
+            <label for="kbContent">自定义回复话术 / 知识正文</label>
+            <textarea id="kbContent" rows="4" placeholder="填写希望系统给出的标准话术或政策说明..."></textarea>
+          </div>
+          <button id="addKbBtn" class="btn pdd-primary">保存到知识库</button>
+
+          <h3 class="mt-16">已加载知识文档与自定义回复（<span id="kbCount">0</span>）</h3>
+          <div id="kbTable" class="table-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: PDD Live Bridge -->
+    <section id="tab-live" class="tab-panel">
+      <div class="kpi-grid">
+        <div class="kpi-card"><div class="kpi-label">桥接进程</div><div class="kpi-val sm" id="liveBridgeStatus">--</div></div>
+        <div class="kpi-card"><div class="kpi-label">当前会话</div><div class="kpi-val sm" id="liveConv">--</div></div>
+        <div class="kpi-card"><div class="kpi-label">自动发送</div><div class="kpi-val sm" id="liveAutoSend">--</div></div>
+        <div class="kpi-card"><div class="kpi-label">待人工确认</div><div class="kpi-val" id="livePendingCount">0</div></div>
+        <div class="kpi-card"><div class="kpi-label">已自动发送</div><div class="kpi-val" id="liveSentCount">0</div></div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="row-between">
+          <h2>人工接待 / AI 托管控制</h2>
+          <button id="manualTakeoverCurrentBtn" class="btn small warn-btn">✋ 人工接管当前会话</button>
+        </div>
+        <p class="hint">
+          买家首次对话时 AI 会自动声明身份并提示可回复「转人工」；买家要求转人工或人工直接介入后，该会话暂停自动回复，接待完成后点击「🤖 AI托管」即可恢复自动回复。
+        </p>
+        <div id="liveHandoffBox"></div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="row-between">
+          <h2>待人工确认的回复（bridge 抓取买家消息后自动生成）</h2>
+          <div class="inline-btns">
+            <label class="hint-inline"><input type="checkbox" id="liveAutoRefresh" checked /> 5 秒自动刷新</label>
+            <button id="refreshLiveBtn" class="btn small">刷新</button>
+          </div>
+        </div>
+        <p class="hint">
+          点「发送」后由本机 bridge 自动切回对应买家会话并发出；如需整套服务一键启动，请双击项目根目录的 <code>一键启动.bat</code>。
+        </p>
+        <div id="liveOutbox" class="table-wrap"></div>
+      </div>
+
+      <div class="card mt-16">
+        <h2>最近抓取到的消息（DOM 监听，无需官方接口）</h2>
+        <div id="liveEvents" class="table-wrap"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

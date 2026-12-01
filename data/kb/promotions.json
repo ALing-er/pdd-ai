@@ -1,0 +1,50 @@
+[
+  {
+    "promo_id": "PROMO_2026_WINTER",
+    "title": "小满衣橱冬季满减优惠",
+    "scope": "global",
+    "rule_type": "full_reduction",
+    "threshold_amount": 150,
+    "discount_amount": 20,
+    "stackable": true,
+    "start_time": "2026-11-15 00:00:00",
+    "end_time": "2027-02-28 23:59:59",
+    "description": "全店商品实付满150元立减20元，可与店铺关注5元无门槛券叠加使用；若订单部分退货导致剩余金额不满150元，优惠将按比例收回。"
+  },
+  {
+    "promo_id": "PROMO_FOLLOW_5",
+    "title": "关注店铺新人5元无门槛券",
+    "scope": "global",
+    "rule_type": "coupon",
+    "threshold_amount": 0,
+    "discount_amount": 5,
+    "stackable": true,
+    "start_time": "2026-01-01 00:00:00",
+    "end_time": "2027-12-31 23:59:59",
+    "description": "首次关注「小满衣橱」即可在商品详情页领取5元无门槛店铺券，下单自动抵扣。"
+  },
+  {
+    "promo_id": "PROMO_DOWN_JACKET_SPECIAL",
+    "title": "90白鸭绒羽绒服专属立减30元",
+    "scope": "product:PDD_1009",
+    "rule_type": "product_coupon",
+    "threshold_amount": 200,
+    "discount_amount": 30,
+    "stackable": false,
+    "start_time": "2026-11-15 00:00:00",
+    "end_time": "2027-02-15 23:59:59",
+    "description": "购买90白鸭绒轻薄短款羽绒服（PDD_1009）可领专属30元优惠券，券后209元，不可与全店满减叠加。"
+  },
+  {
+    "promo_id": "PROMO_1111_EXPIRED",
+    "title": "双十一限时秒杀（已过期）",
+    "scope": "global",
+    "rule_type": "flash_sale",
+    "threshold_amount": 100,
+    "discount_amount": 40,
+    "stackable": false,
+    "start_time": "2026-11-01 00:00:00",
+    "end_time": "2026-11-12 23:59:59",
+    "description": "双十一活动期满100减40元（该活动已于2026年11月12日结束，检索时应自动过滤）。"
+  }
+]

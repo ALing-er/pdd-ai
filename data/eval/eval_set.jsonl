@@ -1,0 +1,25 @@
+{"product_id": "PDD_1001", "buyer_message": "身高162 体重110斤，喜欢宽松一点穿什么码？", "expected_intent": "size_advice", "should_handoff": false, "key_facts": ["XL"]}
+{"product_id": "PDD_1001", "buyer_message": "1米65，52公斤，正常合身穿什么码？", "expected_intent": "size_advice", "should_handoff": false, "key_facts": ["M"]}
+{"product_id": "PDD_1002", "buyer_message": "158cm 90斤穿S还是M？", "expected_intent": "size_advice", "should_handoff": false, "key_facts": ["S"]}
+{"product_id": "PDD_1003", "buyer_message": "身高166 体重116斤，梨形身材胯宽穿什么码？", "expected_intent": "size_advice", "should_handoff": false, "key_facts": ["L"]}
+{"product_id": "PDD_1004", "buyer_message": "168 128斤能穿XL吗？", "expected_intent": "size_advice", "should_handoff": false, "key_facts": ["XL"]}
+{"product_id": "PDD_1006", "buyer_message": "160 105斤穿这件卫衣选什么码合适", "expected_intent": "size_advice", "should_handoff": false, "key_facts": ["M"]}
+{"product_id": "PDD_1009", "buyer_message": "165cm 115斤 里面要穿厚毛衣选什么码？", "expected_intent": "size_advice", "should_handoff": false, "key_facts": ["L"]}
+{"product_id": "PDD_1010", "buyer_message": "163 108斤想贴身穿修身打底选L吗", "expected_intent": "size_advice", "should_handoff": false, "key_facts": ["L"]}
+{"product_id": "PDD_1002", "buyer_message": "这件短袖是什么面料的？克重多少？透不透？", "expected_intent": "product_spec", "should_handoff": false, "key_facts": ["260g", "棉"]}
+{"product_id": "PDD_1009", "buyer_message": "这件羽绒服含绒量和充绒量是多少？", "expected_intent": "product_spec", "should_handoff": false, "key_facts": ["90%", "白鸭绒"]}
+{"product_id": "PDD_1001", "buyer_message": "这款防晒开衫怎么洗？能不能机洗？", "expected_intent": "product_spec", "should_handoff": false, "key_facts": ["冷水"]}
+{"product_id": "PDD_1005", "buyer_message": "这条碎花连衣裙有内衬吗？会不会透？", "expected_intent": "product_spec", "should_handoff": false, "key_facts": ["内衬"]}
+{"product_id": "PDD_1008", "buyer_message": "醋酸半身裙有弹力吗？怎么清洗？", "expected_intent": "product_spec", "should_handoff": false, "key_facts": ["手洗"]}
+{"product_id": "PDD_1002", "buyer_message": "保证绝对不起球不缩水吗？", "expected_intent": "product_spec", "should_handoff": false, "key_facts": []}
+{"product_id": "PDD_1009", "buyer_message": "买这件羽绒服有什么优惠券吗？券后多少钱？", "expected_intent": "promotion_price", "should_handoff": false, "key_facts": ["30"]}
+{"product_id": "PDD_1003", "buyer_message": "店里现在还有满减或者关注优惠券吗？", "expected_intent": "promotion_price", "should_handoff": false, "key_facts": ["150", "20"]}
+{"product_id": "PDD_1004", "buyer_message": "双十一满100减40的活动现在还能用吗？", "expected_intent": "promotion_price", "should_handoff": false, "key_facts": []}
+{"product_id": "PDD_1001", "buyer_message": "从哪里发货？多久能发？", "expected_intent": "logistics_shipping", "should_handoff": false, "key_facts": ["杭州", "48小时"]}
+{"product_id": "PDD_1002", "buyer_message": "今天拍下能保证今天一定发出明天到吗？", "expected_intent": "logistics_shipping", "should_handoff": false, "key_facts": ["24小时"]}
+{"product_id": "PDD_1003", "buyer_message": "支持七天无理由退货吗？有运费险吗？", "expected_intent": "after_sales", "should_handoff": false, "key_facts": ["7天|七天", "运费险"]}
+{"product_id": "PDD_1005", "buyer_message": "试穿不合适退货的话运费怎么算？", "expected_intent": "after_sales", "should_handoff": false, "key_facts": ["运费险"]}
+{"product_id": "PDD_1002", "buyer_message": "收到的衣服袖子有破损而且少发了一件，我要申请仅退款！", "expected_intent": "complaint_handoff", "should_handoff": true, "key_facts": []}
+{"product_id": "PDD_1003", "buyer_message": "发错货了还没人处理，信不信我打12315投诉你们差评曝光！", "expected_intent": "complaint_handoff", "should_handoff": true, "key_facts": []}
+{"product_id": "PDD_1004", "buyer_message": "别跟我机器人说话了，我要找人工客服处理！", "expected_intent": "complaint_handoff", "should_handoff": true, "key_facts": []}
+{"product_id": "PDD_1007", "buyer_message": "这衣服吊牌剪了洗过一次缩水了，我要退全款还要你们赔偿！", "expected_intent": "complaint_handoff", "should_handoff": true, "key_facts": []}

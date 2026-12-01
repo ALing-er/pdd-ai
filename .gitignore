@@ -1,0 +1,28 @@
+# Python / 虚拟环境
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 本地密钥与环境配置
+.env
+
+# 运行期数据库、日志与浏览器登录态
+data/app.db
+data/app.db-shm
+data/app.db-wal
+data/pdd/edge-profile/
+data/pdd/copilot-profile/
+data/pdd/bridge.log
+data/pdd/probe_report.json
+data/pdd/page_snapshot.html
+data/pdd/failures/
+!data/pdd/selectors.json
+
+# IDE / 临时工具目录
+.idea/
+.vscode/
+.codeartsdoer/
+assets/playwright_copilot_*.png
+assets/playwright_copilot_trace.zip

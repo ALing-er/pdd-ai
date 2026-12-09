@@ -39,4 +39,6 @@
    ]
    ```
 4. **`promotions.json`**（可选，带有效期活动规则）：`start_time` / `end_time` 使用 `YYYY-MM-DD HH:MM:SS`，过期规则检索时自动屏蔽。
-5. **CSV 批量导入**：可通过工作台「知识库管理」上传真实商品 CSV，或运行 `python scripts/import_dataset.py` 导入。
+5. **文件批量导入（推荐）**：在「知识库管理」拖拽上传 `.xlsx` / `.csv` / `.json` 文件，先预览新增/更新/错误行，确认后写入数据库；商品表必填 `product_id`、`name`，活动表必填 `promo_id`、`title`。
+6. **命令行导入（备用）**：运行 `python scripts/import_dataset.py --csv your_products.csv` 或 `--json your_products.json`。
+7. **在线管理**：商品支持在「知识库管理」中搜索、新增、编辑、删除（含尺码表），保存后立即参与检索。

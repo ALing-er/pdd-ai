@@ -2,15 +2,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from typing import Any
 
 from .config import settings
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS sessions (
+SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT NOT NULL,
     buyer_message TEXT NOT NULL,
@@ -31,17 +31,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     adopt_status TEXT DEFAULT 'pending',
     final_reply TEXT,
     updated_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS feedback (
+    )""",
+    """CREATE TABLE IF NOT EXISTS feedback (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id INTEGER NOT NULL,
     rating INTEGER NOT NULL,
     note TEXT,
     created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS products (
+    )""",
+    """CREATE TABLE IF NOT EXISTS products (
     product_id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     category TEXT DEFAULT '女装',
@@ -59,9 +57,8 @@ CREATE TABLE IF NOT EXISTS products (
     skus_json TEXT,
     extra_json TEXT,
     updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS size_charts (
+    )""",
+    """CREATE TABLE IF NOT EXISTS size_charts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     product_id TEXT NOT NULL,
     size_label TEXT NOT NULL,
@@ -74,9 +71,8 @@ CREATE TABLE IF NOT EXISTS size_charts (
     shoulder_cm REAL,
     waist_cm REAL,
     fit_note TEXT
-);
-
-CREATE TABLE IF NOT EXISTS promotions (
+    )""",
+    """CREATE TABLE IF NOT EXISTS promotions (
     promo_id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     scope TEXT NOT NULL,
@@ -88,9 +84,8 @@ CREATE TABLE IF NOT EXISTS promotions (
     end_time TEXT,
     description TEXT NOT NULL,
     updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS kb_docs (
+    )""",
+    """CREATE TABLE IF NOT EXISTS kb_docs (
     doc_id TEXT PRIMARY KEY,
     scope TEXT NOT NULL,
     category TEXT NOT NULL,
@@ -99,8 +94,8 @@ CREATE TABLE IF NOT EXISTS kb_docs (
     source_type TEXT DEFAULT 'manual',
     active INTEGER DEFAULT 1,
     updated_at TEXT NOT NULL
-);
-"""
+    )""",
+)
 
 _SESSION_MIGRATIONS: list[tuple[str, str]] = [
     ("history_json", "TEXT"),
@@ -127,10 +122,15 @@ def _connect() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def init_db() -> None:
+def init_db(load_initial_products: Callable[[], list[dict[str, Any]]] | None = None) -> None:
     """Initialize all database tables and apply non-destructive column migrations."""
     with _connect() as conn:
-        conn.executescript(SCHEMA)
+        conn.execute("BEGIN IMMEDIATE")
+        has_catalog = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'products'"
+        ).fetchone()
+        for statement in SCHEMA:
+            conn.execute(statement)
         existing_cols = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
@@ -138,6 +138,9 @@ def init_db() -> None:
         for col_name, col_type in _SESSION_MIGRATIONS:
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_type}")
+        # An existing catalog may be empty because its products were intentionally deleted.
+        if has_catalog is None and load_initial_products is not None:
+            import_products(load_initial_products(), connection=conn)
 
 
 def _now() -> str:
@@ -246,10 +249,31 @@ def save_feedback(session_id: int, rating: int, note: str | None) -> int:
         return int(cur.lastrowid)
 
 
-def upsert_product(product: dict[str, Any]) -> None:
+def import_products(
+    items: list[dict[str, Any]], *, connection: sqlite3.Connection | None = None,
+) -> int:
+    """Import products and their size charts as a single transaction."""
+    count = 0
+    with (nullcontext(connection) if connection is not None else _connect()) as conn:
+        for item in items:
+            product_id = str(item.get("product_id") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if not product_id or not name:
+                continue
+            upsert_product(item, connection=conn)
+            charts = item.get("size_charts")
+            if isinstance(charts, list):
+                replace_size_charts(product_id, charts, connection=conn)
+            count += 1
+    return count
+
+
+def upsert_product(
+    product: dict[str, Any], *, connection: sqlite3.Connection | None = None,
+) -> None:
     """Insert or update a product record."""
     now = _now()
-    with _connect() as conn:
+    with (nullcontext(connection) if connection is not None else _connect()) as conn:
         conn.execute(
             """INSERT INTO products
                (product_id, name, category, price, promo_price, material, fit_type,
@@ -320,9 +344,19 @@ def list_products() -> list[dict[str, Any]]:
     return [_decode_product(row) for row in rows]
 
 
-def replace_size_charts(product_id: str, charts: list[dict[str, Any]]) -> None:
-    """Replace all size chart rows for a product."""
+def delete_product(product_id: str) -> bool:
+    """Delete a product and its size charts."""
     with _connect() as conn:
+        conn.execute("DELETE FROM size_charts WHERE product_id = ?", (product_id,))
+        cur = conn.execute("DELETE FROM products WHERE product_id = ?", (product_id,))
+    return cur.rowcount > 0
+
+
+def replace_size_charts(
+    product_id: str, charts: list[dict[str, Any]], *, connection: sqlite3.Connection | None = None,
+) -> None:
+    """Replace all size chart rows for a product."""
+    with (nullcontext(connection) if connection is not None else _connect()) as conn:
         conn.execute("DELETE FROM size_charts WHERE product_id = ?", (product_id,))
         for row in charts:
             conn.execute(

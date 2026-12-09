@@ -11,6 +11,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from playwright.sync_api import Browser, BrowserContext, Page, Playwright, sync_playwright
@@ -21,6 +22,18 @@ from .settings import PddSettings
 
 class BrowserError(RuntimeError):
     pass
+
+
+def _is_local_cdp(url: str) -> bool:
+    return urlsplit(url).hostname in {"localhost", "127.0.0.1", "::1"}
+
+
+def _cdp_version(cfg: PddSettings, timeout: float) -> httpx.Response:
+    return httpx.get(
+        f"{cfg.cdp_url}/json/version",
+        timeout=timeout,
+        trust_env=not _is_local_cdp(cfg.cdp_url),
+    )
 
 
 def _edge_candidates() -> list[Path]:
@@ -47,8 +60,7 @@ def find_edge(cfg: PddSettings) -> str:
 
 def cdp_alive(cfg: PddSettings, timeout: float = 1.5) -> bool:
     try:
-        resp = httpx.get(f"{cfg.cdp_url}/json/version", timeout=timeout)
-        return resp.status_code == 200
+        return _cdp_version(cfg, timeout).status_code == 200
     except Exception:
         return False
 
@@ -112,6 +124,10 @@ class Attached:
             self.browser.close()
         except Exception:
             pass
+        try:
+            self.pw.stop()
+        except Exception:
+            pass
 
 
 def connect(cfg: PddSettings, *, autolaunch: bool | None = None) -> Attached:
@@ -128,9 +144,19 @@ def connect(cfg: PddSettings, *, autolaunch: bool | None = None) -> Attached:
                 "请检查是否已有同 profile 的 Edge 在运行。"
             )
 
+    endpoint = cfg.cdp_url
+    if _is_local_cdp(endpoint):
+        # 直取本机调试地址，避免 Playwright 再通过系统代理请求 /json/version。
+        try:
+            response = _cdp_version(cfg, timeout=5)
+            response.raise_for_status()
+            endpoint = response.json()["webSocketDebuggerUrl"]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            raise BrowserError(f"无法获取本机 Edge 的 CDP WebSocket 地址：{cfg.cdp_url}") from exc
+
     pw = sync_playwright().start()
     try:
-        browser = pw.chromium.connect_over_cdp(cfg.cdp_url)
+        browser = pw.chromium.connect_over_cdp(endpoint)
     except Exception:
         pw.stop()
         raise

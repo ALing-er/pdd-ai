@@ -28,6 +28,7 @@ from playwright.sync_api import Error as PlaywrightError
 
 from .. import db
 from ..agent import assist_reply
+from ..product_matcher import AMBIGUOUS_PRODUCT_IDS, products_mentioned_by_id
 from . import browser, probe, sender, store, watcher
 from .policy import (
     AutoSendPolicy,
@@ -470,7 +471,11 @@ class Bridge:
         text: str,
         card: dict[str, Any] | None,
     ) -> None:
-        product_id = self._resolve_product(conv_key, text, conv_title, card=card)
+        product_id, ambiguous = self._resolve_product(conv_key, text, conv_title, card=card)
+        if ambiguous:
+            store.set_handoff(conv_key, AMBIGUOUS_PRODUCT_IDS, conv_title)
+            self._queue_needs_human(event_id, conv_key, conv_title, text, AMBIGUOUS_PRODUCT_IDS)
+            return
         conv_state = store.get_conv_state(conv_key)
         history_after = int(conv_state.get("history_after_event_id") or 0)
         history = [
@@ -823,36 +828,41 @@ class Bridge:
         raise ValueError(f"未知命令：{cmd_type}")
 
     # ------------------------------------------------------------- helpers
-    def _match_product(self, text: str, card: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    def _match_product(
+        self, text: str, card: dict[str, Any] | None = None, *, conv_title: str = "",
+    ) -> tuple[dict[str, Any] | None, bool]:
         try:
             products = db.list_products()
         except Exception:
-            return None
+            return None, False
         if not products:
-            return None
+            return None, False
 
-        # 构造待匹配文本：商品/订单卡片的 goodsId / goodsName 优先级最高
         card_id = str((card or {}).get("goodsId") or "").strip()
         card_name = str((card or {}).get("goodsName") or "").strip()
         card_raw = str((card or {}).get("rawText") or "").strip()
-        candidates_text = [t for t in (card_id, card_name, card_raw, text) if t]
-        if not candidates_text:
-            return None
+        if card_id:
+            exact_product = next((p for p in products if p["product_id"] == card_id), None)
+            if exact_product is not None:
+                return exact_product, False
 
-        # 1) 精确或包含匹配（包含截断前缀，如卡片标题带 ... 或知识库带店名前缀）
-        for probe_text in candidates_text:
+        mentioned = products_mentioned_by_id(f"{text}\n{card_name}\n{card_raw}", products)
+        if len(mentioned) > 1:
+            return None, True
+        if mentioned:
+            return mentioned[0], False
+
+        # 商品名称允许卡片标题截断或包含店名前缀。
+        for probe_text in (card_name, card_raw, f"{text} {conv_title}"):
             clean_probe = probe_text.rstrip(".… ").strip()
             if len(clean_probe) < 3:
                 continue
             for p in products:
-                pid = str(p.get("product_id") or "")
                 pname = str(p.get("name") or "").strip()
                 if not pname:
                     continue
-                if pid and pid in probe_text:
-                    return p
                 if pname == clean_probe or pname in clean_probe or clean_probe in pname:
-                    return p
+                    return p, False
 
         # 2) 仅在有商品/订单卡片时做字符重合度模糊匹配（应对标题略有差异）
         if card_name and len(card_name) >= 4:
@@ -868,15 +878,15 @@ class Bridge:
                     best_score = overlap
                     best_p = p
             if best_p and best_score >= 0.6:
-                return best_p
-        return None
+                return best_p, False
+        return None, False
 
     def _bind_product_from_text(
         self, conv_key: str, text: str, conv_title: str, card: dict[str, Any] | None = None
-    ) -> str | None:
-        matched = self._match_product(f"{text} {conv_title}", card=card)
+    ) -> tuple[str | None, bool]:
+        matched, ambiguous = self._match_product(text, card=card, conv_title=conv_title)
         if not matched:
-            return None
+            return None, ambiguous
         pid = str(matched["product_id"])
         prev_state = store.get_conv_state(conv_key)
         prev_pid = str(prev_state.get("product_id") or "")
@@ -893,7 +903,7 @@ class Bridge:
                 pid,
                 f"（已切换，截断旧商品上下文至 #{history_cutoff}）" if history_cutoff else "",
             )
-        return pid
+        return pid, False
 
     def _resolve_product(
         self,
@@ -901,25 +911,25 @@ class Bridge:
         text: str,
         conv_title: str,
         card: dict[str, Any] | None = None,
-    ) -> str | None:
+    ) -> tuple[str | None, bool]:
         # 1) 本条消息/商品卡片明确提到某款商品 -> 优先绑定并持久化到该会话
-        bound = self._bind_product_from_text(conv_key, text, conv_title, card=card)
-        if bound:
-            return bound
+        bound, ambiguous = self._bind_product_from_text(conv_key, text, conv_title, card=card)
+        if bound or ambiguous:
+            return bound, ambiguous
         # 2) 复用该会话之前通过商品/订单卡片绑定的商品
         state = store.get_conv_state(conv_key)
         if state.get("product_id"):
-            return str(state["product_id"])
+            return str(state["product_id"]), False
         # 3) 全局默认商品或单品自动选择
         if self.cfg.product_id:
-            return self.cfg.product_id
+            return self.cfg.product_id, False
         try:
             products = db.list_products()
         except Exception:
-            return None
+            return None, False
         if len(products) == 1 and self.cfg.product_autopick == "single":
-            return products[0]["product_id"]
-        return None
+            return products[0]["product_id"], False
+        return None, False
 
     def _heartbeat(self, status: str) -> None:
         store.set_state(

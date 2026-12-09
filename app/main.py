@@ -4,7 +4,7 @@ import json
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -12,7 +12,8 @@ from pydantic import BaseModel, Field
 from . import db
 from .agent import assist_reply
 from .config import settings
-from .kb_loader import import_products_csv, load_kb_from_disk
+from .importers import build_preview, commit_import
+from .kb_loader import import_products_csv, load_kb_from_disk, read_catalog_file
 from .pdd import store as pdd_store
 from .pdd import win_topmost
 from .pdd.settings import load_pdd_settings
@@ -21,9 +22,9 @@ from .tools import check_guardrails
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    db.init_db()
+    db.init_db(load_initial_products=read_catalog_file)
     pdd_store.init_schema()
-    load_kb_from_disk()
+    load_kb_from_disk(include_products=False)
     yield
 
 
@@ -89,11 +90,17 @@ class ProductCreateRequest(BaseModel):
     support_7d_return: bool = True
     has_freight_insurance: bool = True
     skus: list[str] = Field(default_factory=list)
-    size_charts: list[SizeChartItem] = Field(default_factory=list)
+    size_charts: list[SizeChartItem] | None = None
 
 
 class CsvImportRequest(BaseModel):
     csv_text: str = Field(..., min_length=1)
+
+
+class ImportCommitRequest(BaseModel):
+    kind: Literal["product", "promotion", "kb_doc"]
+    items: list[dict[str, Any]]
+    overwrite: bool = True
 
 
 class PromotionCreateRequest(BaseModel):
@@ -213,17 +220,56 @@ def get_products() -> dict[str, Any]:
 @app.post("/api/products")
 def create_or_update_product(req: ProductCreateRequest) -> dict[str, Any]:
     payload = req.model_dump()
-    charts = payload.pop("size_charts", [])
+    charts = payload.pop("size_charts", None)
     db.upsert_product(payload)
-    if charts:
+    if charts is not None:
         db.replace_size_charts(req.product_id, charts)
     return {"ok": True, "product_id": req.product_id}
+
+
+@app.delete("/api/products/{product_id}")
+def remove_product(product_id: str) -> dict[str, Any]:
+    if not db.delete_product(product_id):
+        raise HTTPException(status_code=404, detail="商品不存在")
+    return {"ok": True, "product_id": product_id}
 
 
 @app.post("/api/products/import-csv")
 def import_products_from_csv(req: CsvImportRequest) -> dict[str, Any]:
     count = import_products_csv(req.csv_text)
     return {"ok": True, "imported": count}
+
+
+@app.post("/api/import/preview")
+async def preview_import_file(
+    file: UploadFile = File(...),
+    default_scope: str = Form("global"),
+    default_category: str = Form("policy"),
+) -> dict[str, Any]:
+    """解析上传文件并返回新增/更新/错误行预览，此步骤不写数据库。"""
+    filename = file.filename or "upload"
+    content = await file.read()
+    try:
+        return build_preview(
+            filename,
+            content,
+            default_scope=default_scope.strip() or "global",
+            default_category=default_category.strip() or "policy",
+        )
+    except ImportError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/import/commit")
+def commit_import_file(req: ImportCommitRequest) -> dict[str, Any]:
+    """确认写入预览数据。"""
+    try:
+        result = commit_import(req.kind, req.items, overwrite=req.overwrite)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, **result}
 
 
 @app.get("/api/promotions")
@@ -381,8 +427,19 @@ def set_window_topmost(req: WindowTopmostRequest) -> dict[str, Any]:
     return win_topmost.set_topmost(req.topmost, req.title)
 
 
+class NoCacheStaticFiles(StaticFiles):
+    """本地前端文件禁用缓存，避免更新后仍加载旧页面/旧脚本。"""
+
+    async def get_response(self, path: str, scope):  # type: ignore[override]
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+        return response
+
+
 if settings.web_dir.exists():
-    app.mount("/static", StaticFiles(directory=str(settings.web_dir)), name="static")
+    app.mount("/static", NoCacheStaticFiles(directory=str(settings.web_dir)), name="static")
 
 
 @app.get("/")
@@ -390,4 +447,11 @@ def serve_index():
     index_path = settings.web_dir / "index.html"
     if not index_path.exists():
         return {"message": "Copilot API running. Web UI not found."}
-    return FileResponse(str(index_path))
+    return FileResponse(
+        str(index_path),
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )

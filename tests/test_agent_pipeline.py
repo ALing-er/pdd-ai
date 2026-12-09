@@ -23,6 +23,7 @@ from eval.run_eval import evaluate_config  # noqa: E402
 class CopilotPipelineTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
+        self._orig_db = settings.db_path
         settings.db_path = Path(self.tmp_dir.name) / "test_app.db"
         # Ensure template fallback mode during deterministic tests
         self._orig_key = settings.llm_api_key
@@ -99,7 +100,53 @@ class CopilotPipelineTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         settings.llm_api_key = self._orig_key
+        settings.db_path = self._orig_db
         self.tmp_dir.cleanup()
+
+    def test_assist_matches_whole_product_ids_and_flags_multiple_ids(self) -> None:
+        db.upsert_product({"product_id": "PDD_9921", "name": "棉麻短外套"})
+        db.upsert_product({"product_id": "PDD_99210", "name": "针织套衫"})
+
+        with TestClient(app) as client:
+            response = client.post("/api/assist", json={"buyer_message": "请问pdd_99210什么时候发货"})
+            self.assertEqual(response.json()["product_id"], "PDD_99210")
+
+            response = client.post("/api/assist", json={"buyer_message": "PDD_9921和PDD_99210有什么区别"})
+            self.assertIsNone(response.json()["product_id"])
+            self.assertTrue(response.json()["handoff_suggested"])
+            self.assertIn("多个商品 ID", response.json()["handoff_reason"])
+
+    def test_startup_preserves_product_edits_and_deletions(self) -> None:
+        for start_with_existing_db in (False, True):
+            with self.subTest(start_with_existing_db=start_with_existing_db):
+                settings.db_path = Path(self.tmp_dir.name) / f"catalog-{start_with_existing_db}.db"
+                if start_with_existing_db:
+                    db.init_db()
+                    load_kb_from_disk()
+
+                with TestClient(app) as client:
+                    edited, deleted, *_ = client.get("/api/products").json()["items"]
+                    product_id = edited["product_id"]
+                    edit = {
+                        "product_id": product_id,
+                        "name": "网页修改的名称",
+                        "size_charts": [{"size_label": "XXL"}],
+                    }
+                    self.assertEqual(client.post("/api/products", json=edit).status_code, 200)
+                    self.assertEqual(client.delete(f"/api/products/{deleted['product_id']}").status_code, 200)
+
+                with TestClient(app) as client:
+                    products = {p["product_id"]: p for p in client.get("/api/products").json()["items"]}
+                    self.assertEqual(products[product_id]["name"], edit["name"])
+                    self.assertEqual([row["size_label"] for row in products[product_id]["size_charts"]], ["XXL"])
+                    self.assertNotIn(deleted["product_id"], products)
+                    for key in products:
+                        self.assertEqual(client.delete(f"/api/products/{key}").status_code, 200)
+
+                with TestClient(app) as client:
+                    self.assertEqual(client.get("/api/products").json()["items"], [])
+                    self.assertEqual(client.post("/api/kb/reload").status_code, 200)
+                    self.assertIn(product_id, [p["product_id"] for p in client.get("/api/products").json()["items"]])
 
     def test_body_metrics_and_size_recommendation(self) -> None:
         m1 = parse_body_metrics("1米65 55kg 喜欢宽松")

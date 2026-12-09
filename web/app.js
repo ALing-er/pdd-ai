@@ -200,21 +200,42 @@ async function loadHealth() {
   badge.textContent = data.llm_enabled ? `LLM: ${data.llm_model}` : "模板降级模式";
 }
 
+let allProducts = [];
+let editingProductId = null;
+let uploadSelectedFile = null;
+let uploadPreviewData = null;
+
+const IMPORT_KIND_LABELS = { product: "商品", promotion: "优惠活动", kb_doc: "知识文档" };
+
 async function loadProducts() {
   const data = await api("/api/products");
+  allProducts = data.items || [];
   const select = document.getElementById("productSelect");
   const prev = select.value;
   select.innerHTML = `<option value="">（通用规则 / 未绑定具体商品）</option>`;
-  data.items.forEach((p) => {
+  allProducts.forEach((p) => {
     const opt = document.createElement("option");
     opt.value = p.product_id;
     opt.textContent = `${p.name} [${p.product_id}]`;
     select.appendChild(opt);
   });
   if (prev) select.value = prev;
+  renderProductTable();
+}
 
-  document.getElementById("productCount").textContent = data.items.length;
-  const rows = data.items
+function renderProductTable() {
+  const searchEl = document.getElementById("productSearch");
+  const query = (searchEl?.value || "").trim().toLowerCase();
+  const items = query
+    ? allProducts.filter(
+        (p) =>
+          String(p.product_id).toLowerCase().includes(query) ||
+          String(p.name || "").toLowerCase().includes(query)
+      )
+    : allProducts;
+
+  document.getElementById("productCount").textContent = allProducts.length;
+  const rows = items
     .map(
       (p) => `<tr>
         <td>${escapeHtml(p.product_id)}</td>
@@ -222,13 +243,388 @@ async function loadProducts() {
         <td>${p.promo_price ?? p.price ?? "-"}</td>
         <td>${escapeHtml(p.material || "-")}</td>
         <td>${(p.size_charts || []).length}档</td>
+        <td class="nowrap">
+          <button class="btn small" data-edit-product="${escapeHtml(p.product_id)}">编辑</button>
+          <button class="btn small danger-outline" data-delete-product="${escapeHtml(p.product_id)}">删除</button>
+        </td>
       </tr>`
     )
     .join("");
+
   document.getElementById("productTable").innerHTML = rows
-    ? `<table><thead><tr><th>ID</th><th>名称</th><th>价格</th><th>面料</th><th>尺码表</th></tr></thead><tbody>${rows}</tbody></table>`
-    : `<div class="hint">暂无商品，请通过左侧 CSV 或 data/kb/products.json 导入真实商品。</div>`;
+    ? `<table><thead><tr><th>ID</th><th>名称</th><th>价格</th><th>面料</th><th>尺码表</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`
+    : `<div class="hint">${
+        query ? "没有匹配的商品" : "暂无商品，请通过上方文件上传或「+ 新增商品」添加。"
+      }</div>`;
 }
+
+function setFieldValue(id, value) {
+  const el = document.getElementById(id);
+  if (el) el.value = value ?? "";
+}
+
+function openProductEditor(productId = null) {
+  const product = productId ? allProducts.find((p) => p.product_id === productId) : null;
+  editingProductId = product ? product.product_id : null;
+
+  document.getElementById("productEditorTitle").textContent = product
+    ? `编辑商品：${product.name}`
+    : "新增商品";
+  const idEl = document.getElementById("pfProductId");
+  idEl.value = product ? product.product_id : "";
+  idEl.disabled = Boolean(product);
+
+  setFieldValue("pfName", product?.name);
+  setFieldValue("pfCategory", product?.category);
+  setFieldValue("pfPrice", product?.price);
+  setFieldValue("pfPromoPrice", product?.promo_price);
+  setFieldValue("pfMaterial", product?.material);
+  setFieldValue("pfFitType", product?.fit_type);
+  setFieldValue("pfElasticity", product?.elasticity);
+  setFieldValue("pfThickness", product?.thickness);
+  setFieldValue("pfCareGuide", product?.care_guide);
+  setFieldValue("pfShipFrom", product?.ship_from);
+  setFieldValue("pfShipTime", product?.ship_time);
+  setFieldValue("pfSkus", (product?.skus || []).join(", "));
+  document.getElementById("pfReturn").checked = product
+    ? Boolean(product.support_7d_return)
+    : true;
+  document.getElementById("pfInsurance").checked = product
+    ? Boolean(product.has_freight_insurance)
+    : true;
+  document.getElementById("pfSizeCharts").value =
+    product && (product.size_charts || []).length
+      ? JSON.stringify(product.size_charts, null, 2)
+      : "";
+  document.getElementById("productEditorMsg").textContent = "";
+
+  const editor = document.getElementById("productEditor");
+  editor.classList.remove("hidden");
+  editor.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function closeProductEditor() {
+  editingProductId = null;
+  document.getElementById("productEditor").classList.add("hidden");
+}
+
+function parsePriceField(id) {
+  const raw = document.getElementById(id).value.trim();
+  if (!raw) return null;
+  const parsed = Number(raw.replace(/[^\d.-]/g, ""));
+  if (!Number.isFinite(parsed)) {
+    throw new Error("价格必须是数字");
+  }
+  return parsed;
+}
+
+async function saveProduct() {
+  const productId = document.getElementById("pfProductId").value.trim();
+  const name = document.getElementById("pfName").value.trim();
+  if (!productId || !name) {
+    return showToast("商品ID和商品名称必填", "error");
+  }
+
+  let charts = [];
+  const rawCharts = document.getElementById("pfSizeCharts").value.trim();
+  if (rawCharts) {
+    try {
+      charts = JSON.parse(rawCharts);
+      if (!Array.isArray(charts)) throw new Error();
+    } catch {
+      return showToast("尺码表必须是合法的 JSON 数组", "error");
+    }
+  }
+
+  let payload;
+  try {
+    payload = {
+      product_id: productId,
+      name,
+      category: document.getElementById("pfCategory").value.trim() || "女装",
+      price: parsePriceField("pfPrice"),
+      promo_price: parsePriceField("pfPromoPrice"),
+      material: document.getElementById("pfMaterial").value.trim() || null,
+      fit_type: document.getElementById("pfFitType").value.trim() || null,
+      elasticity: document.getElementById("pfElasticity").value.trim() || null,
+      thickness: document.getElementById("pfThickness").value.trim() || null,
+      care_guide: document.getElementById("pfCareGuide").value.trim() || null,
+      ship_from: document.getElementById("pfShipFrom").value.trim() || null,
+      ship_time: document.getElementById("pfShipTime").value.trim() || null,
+      support_7d_return: document.getElementById("pfReturn").checked,
+      has_freight_insurance: document.getElementById("pfInsurance").checked,
+      skus: document
+        .getElementById("pfSkus")
+        .value.split(/[,，、;；]+/)
+        .map((item) => item.trim())
+        .filter(Boolean),
+      size_charts: charts,
+    };
+  } catch (err) {
+    return showToast(err.message, "error");
+  }
+
+  try {
+    await api("/api/products", { method: "POST", body: JSON.stringify(payload) });
+    showToast(editingProductId ? "商品已更新" : "商品已新增", "ok");
+    closeProductEditor();
+    await loadProducts();
+  } catch (err) {
+    showToast(`保存失败：${err.message}`, "error");
+  }
+}
+
+async function deleteProduct(productId) {
+  const product = allProducts.find((p) => p.product_id === productId);
+  const label = product ? `${product.name} [${productId}]` : productId;
+  if (!window.confirm(`确认删除商品「${label}」及其尺码表？\n该操作不可撤销。`)) {
+    return;
+  }
+  try {
+    await api(`/api/products/${encodeURIComponent(productId)}`, { method: "DELETE" });
+    if (editingProductId === productId) closeProductEditor();
+    await loadProducts();
+    showToast("商品已删除", "ok");
+  } catch (err) {
+    showToast(`删除失败：${err.message}`, "error");
+  }
+}
+
+async function loadPromotions() {
+  const tableEl = document.getElementById("promoTable");
+  if (!tableEl) return;
+  try {
+    const data = await api("/api/promotions?active_only=false");
+    const items = data.items || [];
+    document.getElementById("promoCount").textContent = items.length;
+    const rows = items
+      .map((p) => {
+        const threshold = p.threshold_amount ? `满${p.threshold_amount}` : "";
+        const discount = p.discount_amount ? `减${p.discount_amount}` : "";
+        const rule = [threshold, discount].filter(Boolean).join(" ") || p.rule_type || "-";
+        const validity =
+          p.start_time || p.end_time
+            ? `${p.start_time || "不限"} ~ ${p.end_time || "不限"}`
+            : "长期有效";
+        return `<tr>
+          <td>${escapeHtml(p.promo_id)}</td>
+          <td>${escapeHtml(p.title)}</td>
+          <td>${escapeHtml(p.scope || "global")}</td>
+          <td>${escapeHtml(rule)}</td>
+          <td>${escapeHtml(validity)}</td>
+        </tr>`;
+      })
+      .join("");
+    tableEl.innerHTML = rows
+      ? `<table><thead><tr><th>活动ID</th><th>名称</th><th>作用域</th><th>优惠</th><th>有效期</th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<div class="hint">暂无优惠活动，可上传 Excel/CSV/JSON 导入。</div>`;
+  } catch (err) {
+    tableEl.innerHTML = `<div class="hint">读取失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function formatFileSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function setUploadFile(file) {
+  uploadSelectedFile = file || null;
+  uploadPreviewData = null;
+  document.getElementById("uploadPreview").innerHTML = "";
+  document.getElementById("uploadPreview").classList.add("hidden");
+  document.getElementById("commitUploadBtn").classList.add("hidden");
+  document.getElementById("uploadMsg").textContent = "";
+  document.getElementById("uploadFileName").textContent = file
+    ? `${file.name}（${formatFileSize(file.size)}）`
+    : "点击选择文件，或把文件拖拽到这里";
+  document.getElementById("previewUploadBtn").disabled = !file;
+}
+
+function resetUpload() {
+  uploadSelectedFile = null;
+  uploadPreviewData = null;
+  const input = document.getElementById("uploadFile");
+  if (input) input.value = "";
+  document.getElementById("uploadPreview").innerHTML = "";
+  document.getElementById("uploadPreview").classList.add("hidden");
+  document.getElementById("commitUploadBtn").classList.add("hidden");
+  document.getElementById("uploadMsg").textContent = "";
+  document.getElementById("uploadFileName").textContent = "点击选择文件，或把文件拖拽到这里";
+  document.getElementById("previewUploadBtn").disabled = false;
+}
+
+async function readJsonResponse(resp) {
+  const text = await resp.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = null;
+  }
+  if (!resp.ok) {
+    const detail = data?.detail
+      ? typeof data.detail === "string"
+        ? data.detail
+        : JSON.stringify(data.detail)
+      : "";
+    throw new Error(detail || text || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+function statusBadge(status) {
+  return status === "update"
+    ? `<span class="status-badge update">更新</span>`
+    : `<span class="status-badge new">新增</span>`;
+}
+
+function renderUploadPreview(data) {
+  const box = document.getElementById("uploadPreview");
+  const summary = data.summary || {};
+  const items = data.items || [];
+  const errors = data.errors || [];
+
+  let html = `<div class="summary-chips">
+    <span class="summary-chip">类型：${escapeHtml(IMPORT_KIND_LABELS[data.kind] || data.kind)}</span>
+    <span class="summary-chip">共 ${summary.total || 0} 条</span>
+    <span class="summary-chip ok">新增 ${summary.new || 0}</span>
+    <span class="summary-chip info">更新 ${summary.update || 0}</span>
+    <span class="summary-chip warn">错误 ${summary.error || 0}</span>
+  </div>`;
+
+  if (errors.length) {
+    html += `<div class="preview-errors"><strong>以下行不会导入：</strong><ul>${errors
+      .slice(0, 10)
+      .map((item) => `<li>第 ${item.row} 行：${escapeHtml(item.message)}</li>`)
+      .join("")}${
+      errors.length > 10 ? `<li>…… 另有 ${errors.length - 10} 条错误</li>` : ""
+    }</ul></div>`;
+  }
+
+  const shown = items.slice(0, 20);
+  if (shown.length && data.kind === "product") {
+    html += `<div class="table-wrap preview-table"><table><thead><tr><th>状态</th><th>商品ID</th><th>名称</th><th>价格</th><th>变更字段</th></tr></thead><tbody>${shown
+      .map(
+        (row) => `<tr>
+          <td>${statusBadge(row._status)}</td>
+          <td>${escapeHtml(row.product_id)}</td>
+          <td>${escapeHtml(row.name)}</td>
+          <td>${row.promo_price ?? row.price ?? "-"}</td>
+          <td>${escapeHtml((row._changed || []).join("、") || "-")}</td>
+        </tr>`
+      )
+      .join("")}</tbody></table></div>`;
+  } else if (shown.length && data.kind === "promotion") {
+    html += `<div class="table-wrap preview-table"><table><thead><tr><th>状态</th><th>活动ID</th><th>名称</th><th>作用域</th><th>有效期</th></tr></thead><tbody>${shown
+      .map(
+        (row) => `<tr>
+          <td>${statusBadge(row._status)}</td>
+          <td>${escapeHtml(row.promo_id)}</td>
+          <td>${escapeHtml(row.title)}</td>
+          <td>${escapeHtml(row.scope || "global")}</td>
+          <td>${escapeHtml(
+            `${row.start_time || "不限"} ~ ${row.end_time || "不限"}`
+          )}</td>
+        </tr>`
+      )
+      .join("")}</tbody></table></div>`;
+  } else if (shown.length) {
+    html += `<div class="table-wrap preview-table"><table><thead><tr><th>状态</th><th>标题 / 触发词</th><th>分类</th><th>作用域</th><th>内容摘要</th></tr></thead><tbody>${shown
+      .map(
+        (row) => `<tr>
+          <td>${statusBadge(row._status)}</td>
+          <td>${escapeHtml(row.title)}</td>
+          <td>${escapeHtml(row.category || "-")}</td>
+          <td>${escapeHtml(row.scope || "global")}</td>
+          <td>${escapeHtml(String(row.content || "").slice(0, 60))}</td>
+        </tr>`
+      )
+      .join("")}</tbody></table></div>`;
+  }
+
+  if (items.length > shown.length) {
+    html += `<div class="hint mt-8">仅展示前 20 条，确认导入时会写入全部 ${items.length} 条。</div>`;
+  }
+
+  box.innerHTML = html;
+  box.classList.remove("hidden");
+}
+
+async function previewUpload() {
+  if (!uploadSelectedFile) {
+    return showToast("请先选择要上传的文件", "error");
+  }
+  const btn = document.getElementById("previewUploadBtn");
+  const oldText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "解析中...";
+  try {
+    const form = new FormData();
+    form.append("file", uploadSelectedFile);
+    form.append(
+      "default_scope",
+      document.getElementById("uploadDocScope").value.trim() || "global"
+    );
+    form.append(
+      "default_category",
+      document.getElementById("uploadDocCategory").value || "policy"
+    );
+    const resp = await fetch("/api/import/preview", { method: "POST", body: form });
+    const data = await readJsonResponse(resp);
+    uploadPreviewData = data;
+    renderUploadPreview(data);
+    document.getElementById("uploadMsg").textContent = `已解析：${data.filename} · ${
+      IMPORT_KIND_LABELS[data.kind] || data.kind
+    }`;
+    document
+      .getElementById("commitUploadBtn")
+      .classList.toggle("hidden", !(data.items || []).length);
+  } catch (err) {
+    uploadPreviewData = null;
+    showToast(`解析失败：${err.message}`, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
+}
+
+async function commitUpload() {
+  if (!uploadPreviewData) {
+    return showToast("请先解析并预览文件", "error");
+  }
+  const btn = document.getElementById("commitUploadBtn");
+  const oldText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "导入中...";
+  try {
+    const res = await api("/api/import/commit", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: uploadPreviewData.kind,
+        items: uploadPreviewData.items,
+      }),
+    });
+    const errorCount = (res.errors || []).length;
+    const message = `导入完成：成功 ${res.imported} 条${
+      res.skipped ? `，跳过 ${res.skipped} 条` : ""
+    }${errorCount ? `，失败 ${errorCount} 条` : ""}`;
+    document.getElementById("uploadMsg").textContent = message;
+    showToast(message, errorCount ? "error" : "ok");
+    uploadPreviewData = null;
+    document.getElementById("uploadPreview").classList.add("hidden");
+    btn.classList.add("hidden");
+    await Promise.all([loadProducts(), loadKbDocs(), loadPromotions()]);
+  } catch (err) {
+    showToast(`导入失败：${err.message}`, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
+}
+
 
 async function loadKbDocs() {
   const data = await api("/api/kb");
@@ -316,6 +712,21 @@ function renderAssistResult(res) {
   document.getElementById("resLatency").textContent = res.latency_ms;
   document.getElementById("resMode").textContent = res.mode;
   document.getElementById("resRewritten").textContent = `检索改写：${res.rewritten_query}`;
+
+  const autoProductEl = document.getElementById("resAutoProduct");
+  if (res.auto_matched && res.product_name) {
+    autoProductEl.textContent = `自动识别商品：${res.product_name}`;
+    autoProductEl.classList.remove("hidden");
+    const select = document.getElementById("productSelect");
+    if (
+      res.product_id &&
+      Array.from(select.options).some((opt) => opt.value === res.product_id)
+    ) {
+      select.value = res.product_id;
+    }
+  } else {
+    autoProductEl.classList.add("hidden");
+  }
 
   const sizeEl = document.getElementById("sizeRecoBox");
   if (res.size_reco) {
@@ -787,6 +1198,7 @@ function setupTabs() {
       if (btn.dataset.tab === "kb") {
         loadProducts();
         loadKbDocs();
+        loadPromotions();
       }
       if (btn.dataset.tab === "live") {
         loadLive();
@@ -817,7 +1229,7 @@ document.getElementById("toggleCompanionBtn").addEventListener("click", () => {
 
 document.getElementById("popupCompanionBtn").addEventListener("click", () => {
   window.open(
-    `${window.location.origin}/?companion=1`,
+    `${window.location.origin}/?companion=1&v=${Date.now()}`,
     "pdd_copilot_sidebar",
     "width=450,height=860,resizable=yes,scrollbars=yes"
   );
@@ -944,8 +1356,51 @@ document.getElementById("reloadKbBtn").addEventListener("click", async () => {
   document.getElementById("kbImportMsg").textContent = `已从 data/kb 重载：${JSON.stringify(res.loaded)}`;
   loadProducts();
   loadKbDocs();
+  loadPromotions();
   showToast("已重载磁盘知识库", "ok");
 });
+
+// --- Product management ---
+document.getElementById("productSearch").addEventListener("input", renderProductTable);
+document.getElementById("newProductBtn").addEventListener("click", () => openProductEditor());
+document.getElementById("cancelProductBtn").addEventListener("click", closeProductEditor);
+document.getElementById("saveProductBtn").addEventListener("click", saveProduct);
+document.getElementById("productTable").addEventListener("click", (event) => {
+  const editBtn = event.target.closest("button[data-edit-product]");
+  if (editBtn) {
+    openProductEditor(editBtn.dataset.editProduct);
+    return;
+  }
+  const deleteBtn = event.target.closest("button[data-delete-product]");
+  if (deleteBtn) {
+    deleteProduct(deleteBtn.dataset.deleteProduct);
+  }
+});
+
+// --- File upload import ---
+document.getElementById("uploadFile").addEventListener("change", (event) => {
+  setUploadFile(event.target.files?.[0] || null);
+});
+const uploadDropEl = document.getElementById("uploadDrop");
+["dragenter", "dragover"].forEach((eventName) => {
+  uploadDropEl.addEventListener(eventName, (event) => {
+    event.preventDefault();
+    uploadDropEl.classList.add("dragging");
+  });
+});
+["dragleave", "drop"].forEach((eventName) => {
+  uploadDropEl.addEventListener(eventName, (event) => {
+    event.preventDefault();
+    uploadDropEl.classList.remove("dragging");
+  });
+});
+uploadDropEl.addEventListener("drop", (event) => {
+  const file = event.dataTransfer?.files?.[0];
+  if (file) setUploadFile(file);
+});
+document.getElementById("previewUploadBtn").addEventListener("click", previewUpload);
+document.getElementById("commitUploadBtn").addEventListener("click", commitUpload);
+document.getElementById("clearUploadBtn").addEventListener("click", resetUpload);
 
 document.getElementById("closeBlindEditorBtn").addEventListener("click", () => {
   editingBlindSessionId = null;

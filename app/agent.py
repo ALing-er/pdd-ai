@@ -8,6 +8,7 @@ import httpx
 from . import db
 from .config import settings
 from .kb_loader import load_forbidden_rules
+from .product_matcher import AMBIGUOUS_PRODUCT_IDS, resolve_product_match
 from .retriever import HybridRetriever
 from .tools import (
     check_guardrails,
@@ -326,6 +327,13 @@ def assist_reply(
     """Run full Copilot pipeline: rewrite, intent, tools, RAG, generation, guardrails, handoff."""
     start_ts = time.perf_counter()
 
+    product_match: dict[str, Any] | None = None
+    ambiguous_product_ids = False
+    if not product_id:
+        product_match, ambiguous_product_ids = resolve_product_match(buyer_message)
+        if product_match:
+            product_id = product_match["product_id"]
+
     product = db.get_product(product_id) if product_id else None
     rules = load_forbidden_rules()
     has_high_risk, risk_keywords = detect_high_risk_handoff(buyer_message, rules)
@@ -426,6 +434,8 @@ def assist_reply(
     handoff_reasons: list[str] = []
     if has_high_risk:
         handoff_reasons.append(f"命中高危/人工词：{'、'.join(risk_keywords)}")
+    if ambiguous_product_ids:
+        handoff_reasons.append(AMBIGUOUS_PRODUCT_IDS)
     if intent != "chitchat" and confidence < threshold and not (
         size_reco and size_reco.get("status") == "matched"
     ):
@@ -489,6 +499,8 @@ def assist_reply(
         "rewritten_query": rewritten,
         "product_id": product_id,
         "product_name": product["name"] if product else None,
+        "auto_matched": bool(product_match),
+        "product_match": product_match,
         "intent": intent,
         "reply": final_draft,
         "size_reco": size_reco,

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>拼多多客服伴侣 Copilot 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261207c" />
 </head>
 <body>
   <header class="topbar">
@@ -128,6 +128,7 @@
               <span class="pill">置信度：<strong id="resConfidence">-</strong></span>
               <span class="pill">耗时：<strong id="resLatency">-</strong> ms</span>
               <span class="pill">模式：<strong id="resMode">-</strong></span>
+              <span class="pill pill-auto hidden" id="resAutoProduct">自动识别商品：-</span>
             </div>
             <div class="sub-info companion-hide" id="resRewritten"></div>
 
@@ -220,47 +221,133 @@
 
     <!-- Tab 3: Knowledge Base -->
     <section id="tab-kb" class="tab-panel">
-      <div class="grid-2">
+      <div class="kb-stack">
         <div class="card">
-          <h2>批量导入真实商品 CSV</h2>
-          <p class="hint">表头支持：<code>product_id,name,category,price,promo_price,material,fit_type,elasticity,thickness,care_guide,ship_from,ship_time,support_7d_return,has_freight_insurance,skus</code></p>
-          <textarea id="csvInput" rows="7" placeholder="粘贴真实导出的商品 CSV 内容..."></textarea>
-          <div class="row-actions">
-            <button id="importCsvBtn" class="btn primary">导入商品 CSV</button>
-            <button id="reloadKbBtn" class="btn secondary">重载磁盘 data/kb</button>
+          <div class="row-between">
+            <h2>文件批量导入（商品 / 优惠活动 / 政策规则）</h2>
+            <span class="pill">xlsx · csv · json · md · txt</span>
           </div>
-          <div id="kbImportMsg" class="sub-info"></div>
-
-          <h3 class="mt-16">当前已入库商品（<span id="productCount">0</span>）</h3>
-          <div id="productTable" class="table-wrap"></div>
+          <p class="hint">
+            上传后先预览「新增 / 更新 / 错误行」，确认后再写入数据库。商品以 product_id 为唯一键，已存在会更新。
+          </p>
+          <div class="upload-meta-grid">
+            <label class="inline-label upload-meta-item">文档分类
+              <select id="uploadDocCategory">
+                <option value="policy">通用政策规则</option>
+                <option value="qa">问答参考知识</option>
+                <option value="custom_reply">自定义回复（标题=触发词）</option>
+              </select>
+            </label>
+            <label class="inline-label upload-meta-item">文档作用域
+              <input id="uploadDocScope" type="text" value="global" placeholder="global 或 product:商品ID" />
+            </label>
+          </div>
+          <label class="upload-drop" id="uploadDrop">
+            <input type="file" id="uploadFile" accept=".xlsx,.csv,.json,.md,.txt" />
+            <strong id="uploadFileName">点击选择文件，或把文件拖拽到这里</strong>
+            <span class="hint">商品表：Excel/CSV/JSON；优惠活动：Excel/CSV/JSON；平台规则：Markdown/TXT/JSON</span>
+          </label>
+          <div class="row-actions">
+            <button id="previewUploadBtn" class="btn primary">解析并预览</button>
+            <button id="commitUploadBtn" class="btn pdd-primary hidden">确认导入</button>
+            <button id="clearUploadBtn" class="btn small">清空</button>
+          </div>
+          <div id="uploadMsg" class="sub-info"></div>
+          <div id="uploadPreview" class="upload-preview hidden"></div>
         </div>
 
         <div class="card">
-          <h2>新增自定义回复 / 政策知识切片</h2>
-          <div class="form-group">
-            <label for="kbCategory">规则类型</label>
-            <select id="kbCategory">
-              <option value="custom_reply">精准自定义回复（命中关键词直接按我写的回复）</option>
-              <option value="qa">问答参考知识（供 AI 检索参考并润色）</option>
-              <option value="policy">通用政策规则（供 AI 检索参考）</option>
-            </select>
+          <div class="row-between">
+            <h2>商品库管理（<span id="productCount">0</span>）</h2>
+            <div class="inline-btns">
+              <input id="productSearch" class="search-input" type="text" placeholder="搜索商品名称 / ID" />
+              <button id="newProductBtn" class="btn pdd-primary">+ 新增商品</button>
+            </div>
           </div>
-          <div class="form-group">
-            <label for="kbScope">作用域</label>
-            <input id="kbScope" type="text" value="global" placeholder="global 或 product:商品ID" />
-          </div>
-          <div class="form-group">
-            <label for="kbTitle">触发关键词 / 知识标题（自定义回复可用 | 填多个触发词，如：退款|怎么退）</label>
-            <input id="kbTitle" type="text" placeholder="例如：退款|怎么退款|退钱" />
-          </div>
-          <div class="form-group">
-            <label for="kbContent">自定义回复话术 / 知识正文</label>
-            <textarea id="kbContent" rows="4" placeholder="填写希望系统给出的标准话术或政策说明..."></textarea>
-          </div>
-          <button id="addKbBtn" class="btn pdd-primary">保存到知识库</button>
 
-          <h3 class="mt-16">已加载知识文档与自定义回复（<span id="kbCount">0</span>）</h3>
-          <div id="kbTable" class="table-wrap"></div>
+          <div id="productEditor" class="product-editor hidden">
+            <div class="editor-head row-between">
+              <strong id="productEditorTitle">新增商品</strong>
+              <button id="cancelProductBtn" class="btn small">取消</button>
+            </div>
+            <div class="form-grid">
+              <div class="form-group"><label for="pfProductId">商品ID *</label><input id="pfProductId" type="text" placeholder="PDD_2001 或平台商品ID" /></div>
+              <div class="form-group"><label for="pfName">商品名称 *</label><input id="pfName" type="text" placeholder="例如：高腰直筒牛仔裤女" /></div>
+              <div class="form-group"><label for="pfCategory">类目</label><input id="pfCategory" type="text" placeholder="女装/牛仔裤" /></div>
+              <div class="form-group"><label for="pfPrice">日常价</label><input id="pfPrice" type="text" placeholder="139" /></div>
+              <div class="form-group"><label for="pfPromoPrice">活动价</label><input id="pfPromoPrice" type="text" placeholder="99" /></div>
+              <div class="form-group"><label for="pfMaterial">面料成分</label><input id="pfMaterial" type="text" placeholder="棉78% 聚酯纤维20% 氨纶2%" /></div>
+              <div class="form-group"><label for="pfFitType">版型</label><input id="pfFitType" type="text" placeholder="高腰直筒" /></div>
+              <div class="form-group"><label for="pfElasticity">弹力</label><input id="pfElasticity" type="text" placeholder="微弹" /></div>
+              <div class="form-group"><label for="pfThickness">厚薄</label><input id="pfThickness" type="text" placeholder="四季常规" /></div>
+              <div class="form-group"><label for="pfCareGuide">洗护说明</label><input id="pfCareGuide" type="text" placeholder="反面冷水机洗" /></div>
+              <div class="form-group"><label for="pfShipFrom">发货地</label><input id="pfShipFrom" type="text" placeholder="广州" /></div>
+              <div class="form-group"><label for="pfShipTime">发货时效</label><input id="pfShipTime" type="text" placeholder="48小时内发货" /></div>
+              <div class="form-group"><label for="pfSkus">规格 SKU（逗号分隔）</label><input id="pfSkus" type="text" placeholder="黑色/S,黑色/M" /></div>
+              <div class="form-group checkbox-group">
+                <label><input id="pfReturn" type="checkbox" checked /> 七天无理由</label>
+                <label><input id="pfInsurance" type="checkbox" checked /> 含运费险</label>
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="pfSizeCharts">尺码表 JSON（数组，可留空）</label>
+              <textarea id="pfSizeCharts" rows="4" placeholder='[{"size_label":"M","height_min":155,"height_max":165,"weight_min_jin":95,"weight_max_jin":110,"chest_cm":96,"length_cm":100,"waist_cm":68,"fit_note":"日常合身"}]'></textarea>
+            </div>
+            <div class="row-actions">
+              <button id="saveProductBtn" class="btn pdd-primary">保存商品</button>
+              <span id="productEditorMsg" class="sub-info"></span>
+            </div>
+          </div>
+
+          <div id="productTable" class="table-wrap"></div>
+
+          <details class="history-collapse mt-16">
+            <summary>旧方式：粘贴 CSV 文本导入 / 重载磁盘知识库</summary>
+            <div class="form-group mt-8">
+              <textarea id="csvInput" rows="5" placeholder="粘贴商品 CSV 内容..."></textarea>
+            </div>
+            <div class="row-actions">
+              <button id="importCsvBtn" class="btn small">粘贴导入</button>
+              <button id="reloadKbBtn" class="btn small">重载磁盘 data/kb</button>
+            </div>
+            <div id="kbImportMsg" class="sub-info"></div>
+          </details>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h2>新增自定义回复 / 政策知识切片</h2>
+            <div class="form-group">
+              <label for="kbCategory">规则类型</label>
+              <select id="kbCategory">
+                <option value="custom_reply">精准自定义回复（命中关键词直接按我写的回复）</option>
+                <option value="qa">问答参考知识（供 AI 检索参考并润色）</option>
+                <option value="policy">通用政策规则（供 AI 检索参考）</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="kbScope">作用域</label>
+              <input id="kbScope" type="text" value="global" placeholder="global 或 product:商品ID" />
+            </div>
+            <div class="form-group">
+              <label for="kbTitle">触发关键词 / 知识标题（自定义回复可用 | 填多个触发词，如：退款|怎么退）</label>
+              <input id="kbTitle" type="text" placeholder="例如：退款|怎么退款|退钱" />
+            </div>
+            <div class="form-group">
+              <label for="kbContent">自定义回复话术 / 知识正文</label>
+              <textarea id="kbContent" rows="4" placeholder="填写希望系统给出的标准话术或政策说明..."></textarea>
+            </div>
+            <button id="addKbBtn" class="btn pdd-primary">保存到知识库</button>
+
+            <h3 class="mt-16">已加载知识文档与自定义回复（<span id="kbCount">0</span>）</h3>
+            <div id="kbTable" class="table-wrap"></div>
+          </div>
+
+          <div class="card">
+            <h2>优惠活动库（<span id="promoCount">0</span>）</h2>
+            <p class="hint">上传优惠活动 Excel/CSV/JSON 后，AI 会优先引用当前生效的活动规则。</p>
+            <div id="promoTable" class="table-wrap"></div>
+          </div>
         </div>
       </div>
     </section>
@@ -309,6 +396,6 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20261207c"></script>
 </body>
 </html>

@@ -519,6 +519,32 @@ class MetricsAndProductCutoffTests(unittest.TestCase):
         recent = store.recent_messages("c1", limit=8, before_id=card_id, after_id=state["history_after_event_id"])
         self.assertEqual([r["id"] for r in recent], [q_id])
 
+    def test_product_id_binding_and_ambiguous_turn(self) -> None:
+        db.upsert_product({"product_id": "sku-12", "name": "棉麻短外套"})
+        db.upsert_product({"product_id": "sku-123", "name": "针织套衫"})
+        bridge = Bridge(_new_cfg(Path(self.tmp.name)), dry_run=True)
+
+        bridge._bind_product_from_text("c1", "请问SKU-123什么时候发货", "买家")
+        self.assertEqual(store.get_conv_state("c1")["product_id"], "sku-123")
+
+        bridge._bind_product_from_text("c2", "[商品卡片]", "买家", {"goodsId": "sku-123"})
+        self.assertEqual(store.get_conv_state("c2")["product_id"], "sku-123")
+        bridge._bind_product_from_text("c3", "[商品卡片]", "买家", {"goodsId": "sku-1234"})
+        self.assertIsNone(store.get_conv_state("c3").get("product_id"))
+
+        message = "sku-12和sku-123哪个便宜"
+        event_id, _ = store.insert_event("c1|new", "c1", "买家", "in", message)
+        bridge._process_inbound_turn(
+            conv_key="c1", conv_title="买家", event_id=event_id,
+            first_event_id=event_id, text=message, card=None,
+        )
+        queued = store.list_outbox(status="needs_human")
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["event_id"], event_id)
+        self.assertIn("多个商品 ID", queued[0]["reason"])
+        self.assertEqual([conv["conv_key"] for conv in store.list_handoff_convs()], ["c1"])
+        self.assertEqual(store.get_conv_state("c1")["product_id"], "sku-123")
+
 
 if __name__ == "__main__":
     unittest.main()

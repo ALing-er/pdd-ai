@@ -3,3 +3,5 @@ uvicorn[standard]>=0.27
 httpx>=0.26
 python-dotenv>=1.0
 playwright>=1.49
+python-multipart>=0.0.9
+openpyxl>=3.1

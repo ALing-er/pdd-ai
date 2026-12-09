@@ -153,18 +153,7 @@ def _parse_float(val: Any) -> float | None:
 
 def import_products_list(items: list[dict[str, Any]]) -> int:
     """Import structured product dicts (and optional nested size_charts) into SQLite."""
-    count = 0
-    for item in items:
-        pid = str(item.get("product_id") or "").strip()
-        name = str(item.get("name") or "").strip()
-        if not pid or not name:
-            continue
-        db.upsert_product(item)
-        charts = item.get("size_charts")
-        if isinstance(charts, list):
-            db.replace_size_charts(pid, charts)
-        count += 1
-    return count
+    return db.import_products(items)
 
 
 def import_products_csv(csv_text: str) -> int:
@@ -204,7 +193,17 @@ def import_products_csv(csv_text: str) -> int:
     return import_products_list(items)
 
 
-def load_kb_from_disk(kb_dir: Path | None = None) -> dict[str, int]:
+def read_catalog_file(kb_dir: Path | None = None) -> list[dict[str, Any]]:
+    path = (kb_dir or settings.kb_dir) / "products.json"
+    if not path.exists():
+        return []
+    items = json.loads(path.read_text(encoding="utf-8"))
+    return items if isinstance(items, list) else []
+
+
+def load_kb_from_disk(
+    kb_dir: Path | None = None, *, include_products: bool = True,
+) -> dict[str, int]:
     """Load policies.md, products.json, and promotions.json from disk into SQLite."""
     target_dir = kb_dir or settings.kb_dir
     stats = {"policies": 0, "products": 0, "promotions": 0}
@@ -218,11 +217,8 @@ def load_kb_from_disk(kb_dir: Path | None = None) -> dict[str, int]:
             db.upsert_kb_doc(doc)
         stats["policies"] = len(sections)
 
-    products_path = target_dir / "products.json"
-    if products_path.exists():
-        items = json.loads(products_path.read_text(encoding="utf-8"))
-        if isinstance(items, list):
-            stats["products"] = import_products_list(items)
+    if include_products:
+        stats["products"] = import_products_list(read_catalog_file(target_dir))
 
     promotions_path = target_dir / "promotions.json"
     if promotions_path.exists():

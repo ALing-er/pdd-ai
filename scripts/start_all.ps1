@@ -1,6 +1,7 @@
 ﻿<#
 .SYNOPSIS
   一键启动拼多多智能客服全套服务：
+  0. 检查虚拟环境与依赖，缺失时自动创建并安装 requirements.txt
   1. 启动本地 Copilot 后端（http://127.0.0.1:8000）
   2. 打开专用 Edge（拼多多商家客服登录/工作台页）
   3. 同时打开本地客服 Copilot 页面
@@ -30,10 +31,6 @@ $Uvicorn = Join-Path $RootDir ".venv\Scripts\uvicorn.exe"
 $EdgeScript = Join-Path $PSScriptRoot "start_pdd_edge.ps1"
 $CopilotUrl = "http://127.0.0.1:$WebPort/"
 
-if (-not (Test-Path $Python)) {
-    throw "未找到虚拟环境 Python：$Python"
-}
-
 function Test-HttpOk {
     param([string]$Url)
     try {
@@ -47,6 +44,29 @@ function Test-HttpOk {
 Write-Host "==================================================" -ForegroundColor Cyan
 Write-Host "  拼多多智能客服 Copilot · 一键启动" -ForegroundColor Cyan
 Write-Host "==================================================" -ForegroundColor Cyan
+
+# 依赖自检：虚拟环境或新增依赖缺失时自动补齐（文件导入依赖 openpyxl / python-multipart）
+if (-not (Test-Path $Python)) {
+    Write-Host "[依赖] 未找到 .venv，正在自动创建虚拟环境..." -ForegroundColor Yellow
+    $systemPython = (Get-Command python -ErrorAction SilentlyContinue).Source
+    if (-not $systemPython) {
+        throw "未找到 Python，请先安装 Python 3.11+ 并加入 PATH。"
+    }
+    & $systemPython -m venv (Join-Path $RootDir ".venv")
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $Python)) {
+        throw "创建虚拟环境失败，请手动执行：python -m venv .venv"
+    }
+}
+
+& $Python -c "import fastapi, uvicorn, httpx, dotenv, multipart, openpyxl, playwright"
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[依赖] 检测到缺少运行依赖，正在根据 requirements.txt 自动安装..." -ForegroundColor Yellow
+    & $Python -m pip install --disable-pip-version-check -r (Join-Path $RootDir "requirements.txt")
+    if ($LASTEXITCODE -ne 0) {
+        throw "依赖安装失败，请手动执行：$($Python) -m pip install -r requirements.txt"
+    }
+}
+Write-Host "[依赖] 运行依赖已就绪（含 Excel/文件上传支持）。" -ForegroundColor Green
 
 # 0. 可选清理残留的专用 Edge（避免旧隐藏窗口占着登录态）
 if ($ResetEdge) {
@@ -86,7 +106,7 @@ Write-Host "[2/4] 启动拼多多专用 Edge（CDP 端口 $CdpPort）..." -Foreg
 & $EdgeScript -Port $CdpPort
 
 # 3. 以独立伴侣小窗（440x860，默认贴靠屏幕右侧）打开客服 Copilot 工作台页面
-$CopilotCompanionUrl = "${CopilotUrl}?companion=1&tab=live"
+$CopilotCompanionUrl = "${CopilotUrl}?companion=1&tab=live&v=$([DateTimeOffset]::Now.ToUnixTimeSeconds())"
 Write-Host "[3/4] 以伴侣小窗模式打开客服 Copilot：$CopilotCompanionUrl" -ForegroundColor Cyan
 $edgeCandidates = @(
     "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",

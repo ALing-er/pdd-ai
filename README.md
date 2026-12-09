@@ -1,30 +1,34 @@
 # 拼多多智能客服自动回复 & 人机协同 Copilot 系统
 
-基于 `FastAPI` + `SQLite` + `Playwright (CDP)` + 大模型 + 混合 RAG 构建的拼多多女装客服自动回复与人机协同系统。**无需拼多多官方开放平台消息接口**，通过本地浏览器 CDP 附着已登录的拼多多商家工作台，实现实时抓取买家消息、自动绑定咨询商品、合规生成并自动发送回复，以及完善的人工接管 / 一键交回 AI 托管闭环。
+基于 `FastAPI` + `SQLite` + `Playwright (CDP)` + 大模型 + 混合 RAG 构建的拼多多女装客服自动回复与人机协同系统。无需拼多多官方客服消息接口，通过本地 Edge 附着已登录的商家工作台，实现实时抓取买家消息、自动识别商品、合规生成回复、自动/人工发送，以及知识库的批量导入与在线管理。
 
 ---
 
-## 核心特性
+## 功能特性
 
-### 1. 无官方接口实时收发（CDP + DOM 桥接）
-- **复用真实登录态**：使用独立 Edge 用户目录（`data/pdd/edge-profile`）扫码登录一次即可长期复用，关闭后台渲染节流。
-- **多会话自动轮询**：自动识别左侧「待回复」列表（`ul.five-minute`），在人工未打字且未人工接管时自动点开处理。
-- **全类型卡片解析与商品自动绑定**：支持 `.lego-card`（咨询商品规格）、`.good-card`（商品链接卡片）、`.commonCard`（当前用户来自商品详情页）、`.order-card`（订单卡片），自动匹配知识库商品并按会话持久化；切换商品时自动截断旧商品上下文，避免跨商品串味。
-- **买家连发聚合防抖**：默认 `2.5s` 短防抖，将买家连续发出的多条短消息（如 `在吗` → `165，120` → `穿多大码`）合并为一轮一次性回复。
-- **平台异常与防误判保护**：
-  - 自动识别拼多多官方「`-自动回复` / 机器人」发言，不误触发人工接管；
-  - 实时检测「账户在别处登录」与「网络出现问题」弹窗，断网自动刷新恢复，顶号实时告警。
+- **无官方接口实时收发**：复用专用 Edge 的登录态，通过 CDP + DOM 监听抓取消息，支持多会话轮询、买家连发防抖、商品/订单卡片解析。
+- **人机协同托管**：AI 首条回复自动声明身份；买家要求转人工或触发高危售后时，Copilot 小窗弹窗提醒并暂停自动回复，人工处理后可一键交回 AI。
+- **混合 RAG 与尺码推荐**：商品参数、尺码表、优惠活动、政策话术统一检索；支持 `165，120穿多大码` 等口语化尺码计算。
+- **合规护栏**：拦截微信/手机号/QQ/二维码等站外导流词，以及绝对化承诺、越界赔付等高风险话术；高危场景强制转人工。
+- **文件批量导入**：支持 `.xlsx` / `.csv` / `.json` 商品与活动表，`.md` / `.txt` 政策规则；先预览新增/更新/错误行，确认后写入。
+- **商品库在线管理**：可搜索、新增、编辑、删除商品及尺码表，保存后立即参与检索。
+- **商品自动识别**：买家消息提到商品名称、型号或商品 ID 时自动绑定；多个商品得分接近时判定歧义，交人工选择。
 
-### 2. 人机协同托管闭环（Copilot 置顶小窗）
-- **AI 首次身份声明**：每个买家会话的首条 AI 回复自动附带声明，告知买家如需真人服务可直接回复「转人工」。
-- **转人工强提醒**：买家发送「转人工 / 人工客服」、发送图片或触发高危投诉时，AI 先发一句礼貌过渡话术保住 3 分钟回复率，随后静默锁定该会话，Copilot 小窗立即弹出**顶部红框提醒 + 提示音 + 桌面通知**。
-- **一键「🤖 交回 AI 托管」**：人工处理完毕后，点击 Copilot 中的「交回 AI 托管」，AI 立即恢复自动回复；工作台待确认列表点「发送」时支持自动切回目标买家会话。
-- **默认小窗 + 原生窗口置顶**：一键启动自动在屏幕右侧打开 `440×860` 伴侣小窗，并通过 Windows 原生 `SetWindowPos` 后台保活固定在屏幕最上方（可随时点击顶部「📌 已置顶」切换）。
+---
 
-### 3. 混合 RAG、确定性尺码计算与合规护栏
-- **多源服装知识库**：商品参数、结构化尺码表、时效活动券、售后物流政策、违禁词规则、自定义默认话术（如 `data/kb/custom_replies.json` 中的退换货标准回复）。
-- **确定性尺码推荐**：支持 `165，120穿多大码`、`165cm/55kg` 等口语体型解析，自动剥离商品卡片标题与价格噪声。
-- **拼多多合规护栏**：严防站外导流（微信/手机号/QQ/私下转账）与绝对化承诺词；高危售后（仅退款、破损、吊牌剪了、12315 等）强制转人工并提供处置 SOP。
+## 技术选型
+
+| 模块 | 技术 | 选型理由 |
+|---|---|---|
+| 后端服务 | FastAPI + Uvicorn | 轻量、异步、自带 OpenAPI，适合本地单机服务 |
+| 数据存储 | SQLite（WAL） | 单机零运维，支持 FastAPI 与 bridge 双进程并发读写 |
+| 浏览器接入 | Playwright + Edge CDP | 无官方客服接口时，复用真实登录态的低门槛方案 |
+| 大模型调用 | httpx + OpenAI 兼容接口 | 可接任意兼容网关；未配置时自动降级为模板话术 |
+| 知识检索 | BM25 + TF-IDF 混合 | 无需向量库和 embedding 服务，启动快、结果可解释 |
+| 文件解析 | openpyxl + csv / json | 覆盖 Excel、CSV、JSON；配合 python-multipart 接收上传 |
+| 前端 | 原生 HTML / CSS / JavaScript | 无构建步骤，440px 伴侣小窗直接加载，修改即生效 |
+| 启动与运维 | PowerShell | Windows 一键启动、Edge 拉起、依赖自检与进程管理 |
+| 测试 | unittest + FastAPI TestClient | 覆盖 Agent、检索、护栏、桥接与 API |
 
 ---
 
@@ -32,157 +36,176 @@
 
 ```mermaid
 flowchart LR
-  PDD["拼多多商家工作台 (专用 Edge · CDP 9222)"]
-  PDD -->|"DOM 增量扫描 / 卡片识别 / 待回复切换"| BR["app/pdd/bridge.py 实时桥接"]
-  BR -->|"消息防抖 + 商品自动绑定"| AG["app/agent.py RAG + 尺码工具 + 护栏"]
-  AG --> POL["app/pdd/policy.py 白名单 / 置信度 / 限速 / 托管策略"]
-  POL -->|"允许自动发送"| SND["app/pdd/sender.py 模拟输入 + 发送确认"]
-  SND --> PDD
-  POL -->|"转人工 / 待确认"| DB["SQLite (data/app.db · WAL)"]
-  DB <--> API["app/main.py FastAPI :8000"]
-  API <--> UI["Copilot 置顶伴侣小窗 (web/)"]
-  UI -->|"一键发送 / 交回 AI 托管"| DB
+  PDD["拼多多商家工作台<br/>专用 Edge · CDP 9222"]
+  BR["app/pdd<br/>采集 / 防抖 / 发送"]
+  AG["app/agent.py<br/>意图 / RAG / 尺码 / 护栏"]
+  DB[("SQLite<br/>data/app.db")]
+  API["FastAPI<br/>app/main.py"]
+  UI["Copilot 小窗<br/>web/"]
+  UP["文件上传<br/>xlsx/csv/json/md"]
+
+  PDD -->|"DOM 消息 / 卡片"| BR
+  BR -->|"发送回复"| PDD
+  BR -->|"生成草稿"| AG
+  AG -->|"引用 / 会话"| DB
+  BR -->|"写入队列 / 状态"| DB
+  DB -->|"读取队列 / 状态"| BR
+  UP --> API
+  API <--> DB
+  UI <--> API
 ```
+
+- **双进程**：FastAPI 负责页面与接口，bridge 负责浏览器自动化，两边通过 SQLite 通信，互不阻塞。
+- **单机部署**：业务数据、知识库、登录态全部保存在本机 `data/` 目录。
+- **可降级**：未配置大模型时自动使用模板话术，系统仍可运行。
 
 ---
 
 ## 快速开始
 
-### 环境准备
-- Windows 10/11 + Python 3.11+ + Microsoft Edge
-- 安装依赖：
-  ```powershell
-  python -m venv .venv
-  .\.venv\Scripts\pip.exe install -r requirements.txt
-  ```
-- 配置环境变量（不填 `LLM_API_KEY` 时自动降级为模板模式）：
-  ```powershell
-  Copy-Item .env.example .env
-  # 编辑 .env 填入 LLM_BASE_URL / LLM_MODEL / LLM_API_KEY
-  ```
+### 环境要求
 
-### 一键启动（推荐）
-直接双击项目根目录的 **[一键启动.bat](一键启动.bat)**，或在 PowerShell 运行：
+- Windows 10/11
+- Python 3.11+
+- Microsoft Edge
+
+### 安装依赖
 
 ```powershell
-# 自动发送模式（默认）：启动后端 + 拼多多专用 Edge + 右侧置顶 Copilot 小窗 + 实时桥接
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt
+```
+
+配置环境变量（不填 `LLM_API_KEY` 时自动降级为模板模式）：
+
+```powershell
+Copy-Item .env.example .env
+# 编辑 .env 填入 LLM_BASE_URL / LLM_MODEL / LLM_API_KEY
+```
+
+### 一键启动（推荐）
+
+直接双击项目根目录的 **[一键启动.bat](一键启动.bat)**。首次运行会自动创建 `.venv` 并安装依赖，随后启动后端、专用 Edge、右侧置顶 Copilot 小窗和实时桥接。
+
+```powershell
+# 自动发送模式（默认）
 powershell -ExecutionPolicy Bypass -File scripts/start_all.ps1
 
-# 半自动审批模式（仅生成草稿，在 Copilot 小窗人工点发送）
+# 半自动模式：只生成草稿，人工点发送
 powershell -ExecutionPolicy Bypass -File scripts/start_all.ps1 -AutoSend:$false
 
-# 如有残留的旧专用 Edge 窗口，先清理再启动
+# 清理残留的专用 Edge 窗口后启动
 powershell -ExecutionPolicy Bypass -File scripts/start_all.ps1 -ResetEdge
 ```
 
-> **防顶号提示**：请勿在其他普通浏览器（Edge/Chrome）里同时打开拼多多客服聊天页；长期运营建议在拼多多商家后台新建一个**专用客服子账号**登录到本工具的专用 Edge 中。
+> 请勿在其他普通浏览器里同时打开拼多多客服聊天页，以免顶掉登录态。长期运营建议使用专用客服子账号登录本工具的 Edge。
 
-### 分步调试命令
+### 常用调试命令
+
 ```powershell
-# 1) 离线环境自检（使用本地 mock 页验证 CDP + 采集 + 发送全链路，无需拼多多账号）
+# 离线端到端自检（本地 mock 页面，无需拼多多账号）
 .\.venv\Scripts\python.exe scripts/check_pdd_env.py
 
-# 2) 仅启动专用 Edge（CDP 9222）
-powershell -ExecutionPolicy Bypass -File scripts/start_pdd_edge.ps1
-
-# 3) 页面探针（拼多多改版时导出 DOM / 选择器 / WebSocket 报告，用于更新 data/pdd/selectors.json）
+# 页面探针：拼多多改版时导出 DOM / 选择器，用于更新 data/pdd/selectors.json
 .\.venv\Scripts\python.exe -m app.pdd.bridge probe --seconds 20 --reload
 
-# 4) 只监听打印消息（不生成、不发送）
-.\.venv\Scripts\python.exe -m app.pdd.bridge watch
-
-# 5) 试跑生成回复但不真正发送
+# 只生成不发送
 .\.venv\Scripts\python.exe -m app.pdd.bridge run --dry-run
 
-# 6) 查看当前桥接运行状态与队列统计
+# 查看桥接状态与队列
 .\.venv\Scripts\python.exe -m app.pdd.bridge status
 ```
 
 ---
 
-## 项目目录结构
+## 项目结构
 
 ```text
 dianshang_agent/
-├── 一键启动.bat                 # Windows 双击一键启动入口
-├── .env.example                 # 环境变量模板（大模型与 PDD 桥接全部开关）
-├── requirements.txt             # Python 依赖（FastAPI / Uvicorn / httpx / Playwright）
+├── 一键启动.bat                 # Windows 双击启动入口
+├── requirements.txt             # Python 依赖
 ├── app/
-│   ├── main.py                  # FastAPI 服务（Copilot / KB / PDD 实时接待 / 窗口置顶 API）
-│   ├── agent.py                 # 意图识别、上下文改写、自定义回复、RAG、大模型与护栏流水线
-│   ├── retriever.py             # BM25 + 向量混合检索（支持 product_id 硬过滤）
-│   ├── tools.py                 # 体型解析、确定性尺码计算、违禁词与高危词检测
-│   ├── kb_loader.py             # 加载 policies.md / products.json / promotions.json / custom_replies.json
-│   ├── db.py                    # 主业务 SQLite 表（商品、尺码、活动、知识库、会话、反馈）
-│   ├── config.py                # 应用基础配置
-│   └── pdd/                     # 拼多多无官方接口实时桥接模块
-│       ├── bridge.py            # 主循环（基线、防抖聚合、商品绑定、自动发送、转人工与命令执行）
-│       ├── browser.py           # 专用 Edge 拉起与 CDP 附着、健康恢复
-│       ├── watcher.js / .py     # 注入页面的 DOM 监听器（消息、卡片、待回复列表、断线检测）
-│       ├── sender.py            # 可信输入、发送按钮点击与气泡回显确认
-│       ├── policy.py            # 自动发送策略（白名单、置信度、限速、转人工与 AI 首响声明）
-│       ├── store.py             # 桥接状态表（pdd_events / pdd_outbox / pdd_conv_state / pdd_commands）
-│       ├── settings.py          # 桥接运行参数与 selectors.json 加载
-│       ├── probe.py             # 页面 DOM 与 WebSocket 探针工具
-│       └── win_topmost.py       # Windows 原生窗口置顶与失焦保活
-├── web/
-│   ├── index.html               # Copilot 工作台 / 运营看板 / 知识库管理 / 实时接待界面
-│   ├── app.js                   # 前端交互、全局转人工提醒（声音+通知）、置顶与托管控制
-│   └── styles.css               # 样式（含 440px 伴侣窄屏布局）
+│   ├── main.py                  # FastAPI 接口与页面服务
+│   ├── agent.py                 # 对话编排：意图 / RAG / 生成 / 护栏
+│   ├── retriever.py             # BM25 + TF-IDF 混合检索
+│   ├── tools.py                 # 尺码计算、违禁词、高危词
+│   ├── kb_loader.py             # 加载 data/kb 知识库
+│   ├── importers.py             # 文件导入：解析 / 预览 / 写入
+│   ├── product_matcher.py       # 商品自动识别
+│   ├── db.py                    # SQLite 数据访问
+│   ├── config.py                # 基础配置
+│   └── pdd/                     # 拼多多实时桥接
+│       ├── bridge.py            # 主循环、防抖、发送、转人工
+│       ├── browser.py           # Edge 拉起与 CDP 附着
+│       ├── watcher.js / .py     # 页面 DOM 监听
+│       ├── sender.py            # 模拟输入与发送确认
+│       ├── policy.py            # 自动发送策略
+│       ├── store.py             # 桥接状态与队列
+│       └── probe.py             # 页面探针
+├── web/                         # Copilot 前端（原生 HTML/CSS/JS）
 ├── data/
-│   ├── kb/                      # 知识库源文件（商品、活动、政策、违禁词、自定义默认回复）
-│   ├── eval/eval_set.jsonl      # 离线评测集
-│   └── pdd/selectors.json       # 已按真实拼多多工作台校准的 DOM 选择器配置
-├── scripts/
-│   ├── start_all.ps1            # 一键启动核心脚本（后端 + 专用 Edge + 置顶小窗 + 桥接）
-│   ├── start_pdd_edge.ps1       # 单独启动专用 Edge 脚本
-│   ├── check_pdd_env.py         # 离线端到端链路自检
-│   └── import_dataset.py        # 命令行批量导入真实商品 CSV/JSON
-├── eval/run_eval.py             # 离线消融对比评测脚本
-├── tests/
-│   ├── test_agent_pipeline.py   # Agent / RAG / 护栏 / API 单元测试
-│   ├── test_pdd_bridge.py       # PDD 桥接 / 防抖 / 置顶 / 托管 / 真实 Edge Mock 集成测试
-│   └── fixtures/pdd_mock.html   # 离线模拟聊天工作台页面
-└── docs/
-    ├── PDD无接口实时接入方案.md   # 无官方接口技术方案、校准指南与风控边界
-    ├── 需求分析与市场调研报告.md
-    └── eval_report.md
+│   ├── app.db                   # 运行时 SQLite（自动生成）
+│   ├── kb/                      # 商品、活动、政策、违禁词源文件
+│   └── pdd/                     # 选择器配置、日志、浏览器登录态
+├── scripts/                     # 启动、自检、导入脚本
+├── tests/                       # 单元与浏览器集成测试
+├── eval/                        # 离线评测脚本
+└── docs/                        # 方案、调研与评测报告
 ```
 
 ---
 
-## 导入真实数据与自定义回复
+## 数据导入与商品管理
 
-- **批量导入商品**：
-  - 网页端：在「知识库管理」粘贴商品 CSV 导入；
-  - 命令行：
-    ```powershell
-    .\.venv\Scripts\python.exe scripts/import_dataset.py --csv your_products.csv
-    .\.venv\Scripts\python.exe scripts/import_dataset.py --json your_products.json
-    ```
-  - 字段格式详见 [data/kb/README.md](data/kb/README.md)。
-- **修改默认回复（如退换货标准话术）**：
-  - 编辑 [data/kb/custom_replies.json](data/kb/custom_replies.json) 后在网页端点击「重载磁盘知识库」或重启服务；
-  - 也可直接在 Copilot「知识库管理」页面在线新增/删除自定义回复。
+### 网页上传（推荐）
+
+打开「知识库管理」→ 拖入文件 →「解析并预览」→ 检查新增/更新/错误行 →「确认导入」。
+
+| 内容 | 格式 | 必填字段 |
+|---|---|---|
+| 商品 | `.xlsx` / `.csv` / `.json` | `product_id`、`name` |
+| 优惠活动 | `.xlsx` / `.csv` / `.json` | `promo_id`、`title` |
+| 政策 / 规则 / 话术 | `.md` / `.txt` / `.json` | 标题、正文 |
+
+- 表头支持中英文，例如 `商品ID` / `product_id`、`日常价` / `price`、`规格` / `skus`。
+- 商品以 `product_id` 为唯一键，已存在则更新；只覆盖文件中实际提供的列。
+- Markdown 按 `## 标题` 拆分为知识切片，同一文件重复上传会清理旧切片。
+- 尺码表可用 `size_charts` 列（JSON 数组）导入，也可在商品库中直接编辑。
+
+### 命令行导入（备用）
+
+```powershell
+.\.venv\Scripts\python.exe scripts/import_dataset.py --csv your_products.csv
+.\.venv\Scripts\python.exe scripts/import_dataset.py --json your_products.json
+```
+
+字段格式详见 [data/kb/README.md](data/kb/README.md)。
+
+### 自定义回复
+
+编辑 [data/kb/custom_replies.json](data/kb/custom_replies.json) 后，在网页端点击「重载磁盘 data/kb」或重启服务；也可在「知识库管理」页面在线新增/删除。
 
 ---
 
-## 运行测试与离线评测
+## 运行测试与评测
 
 ```powershell
-# 运行全套单元与浏览器集成测试（32 项）
+# 单元与浏览器集成测试
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 
-# 运行离线端到端链路自检
+# 离线端到端自检
 .\.venv\Scripts\python.exe scripts/check_pdd_env.py
 
-# 运行评测集消融实验并生成报表
+# 离线评测并生成报告
 .\.venv\Scripts\python.exe eval/run_eval.py --dataset data/eval/eval_set.jsonl --out docs/eval_report.md
 ```
 
 ---
 
-## 风控与合规说明
+## 注意事项
 
-- 本项目通过本地浏览器的辅助自动化实现消息收发，**不绕过平台认证、不逆向签名接口**。
-- 建议始终开启保守频率限制（默认每分钟 6 条、单日 500 条），使用专用客服子账号，并保留高危售后人工审核机制；长期大规模商用建议同步申请拼多多开放平台正规服务商 / 商家自研接口权限。
+- 本项目通过本地浏览器的辅助自动化实现消息收发，不绕过平台认证、不逆向签名接口。
+- 建议保持保守发送频率（默认每分钟 6 条、单日 500 条），并使用专用客服子账号。
+- 拼多多页面改版后，可能需要通过 `probe` 重新校准 `data/pdd/selectors.json`。
+- `.env`、`data/app.db`、浏览器登录态目录均已加入 `.gitignore`，请勿提交到代码仓库。
+- 长期大规模商用建议同步申请拼多多开放平台正规服务商 / 商家自研接口权限。

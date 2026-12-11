@@ -3,7 +3,48 @@
     "doc_id": "custom_default_return_exchange",
     "scope": "global",
     "category": "custom_reply",
-    "title": "退换货|退货|换货|退换|怎么退|可以退吗|能退吗|退货包运费|七天无理由|7天无理由|运费险",
-    "content": "亲，这款支持7天内无理由退货包运费，需保持吊牌完整、未穿着外出、未洗涤且不影响二次销售，按流程寄回填写单号即可～亲是遇到尺码不合适还是其他问题呢？方便的话说下具体情况，我帮您看看怎么处理。"
+    "source_type": "bundled_faq",
+    "title": "怎么申请退货|如何申请退货|退货怎么操作|退货流程是什么|怎么换货|如何申请换货|换货怎么操作|换货流程是什么",
+    "content": "亲，请打开拼多多订单详情，进入售后页面，按页面提供的选项提交申请。需要寄回时，请按页面指引操作并填写物流单号。"
+  },
+  {
+    "doc_id": "custom_faq_greeting",
+    "scope": "global",
+    "category": "custom_reply",
+    "source_type": "bundled_faq",
+    "title": "在吗|在不在|有人吗|你好|您好|亲在吗|客服在吗",
+    "content": "亲，在的～请问您想了解什么？"
+  },
+  {
+    "doc_id": "custom_faq_thanks",
+    "scope": "global",
+    "category": "custom_reply",
+    "source_type": "bundled_faq",
+    "title": "谢谢|谢谢你|谢谢啦|多谢|感谢|感谢您",
+    "content": "不客气，亲～有其他问题随时问我。"
+  },
+  {
+    "doc_id": "custom_faq_tracking_location",
+    "scope": "global",
+    "category": "custom_reply",
+    "source_type": "bundled_faq",
+    "title": "在哪里看物流|在哪里查看物流|怎么查看物流|物流在哪里看|快递单号在哪里看|在哪里看快递单号|怎么查快递单号",
+    "content": "亲，打开拼多多的订单详情，点击「查看物流」就能看到物流记录和快递单号，具体信息以订单页面为准。"
+  },
+  {
+    "doc_id": "custom_faq_insurance_location",
+    "scope": "global",
+    "category": "custom_reply",
+    "source_type": "bundled_faq",
+    "title": "运费险在哪里看|在哪里看运费险|怎么看有没有运费险|在哪里看退货包运费|退货包运费在哪里看",
+    "content": "亲，可以在拼多多订单详情的服务保障里查看是否显示「退货包运费」或运费险，是否适用以及补贴额度以该订单页面为准。"
+  },
+  {
+    "doc_id": "custom_faq_care_location",
+    "scope": "global",
+    "category": "custom_reply",
+    "source_type": "bundled_faq",
+    "title": "哪里看洗护说明|在哪里看洗护说明|洗护说明在哪看|怎么看洗护标签|洗护标签在哪",
+    "content": "亲，可以先看商品详情页的洗护说明。收到商品后，也可以查看衣物内侧的洗护标签，按这件衣服的说明清洗。"
   }
 ]

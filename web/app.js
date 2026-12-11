@@ -202,8 +202,8 @@ async function loadHealth() {
 
 let allProducts = [];
 let editingProductId = null;
-let uploadSelectedFile = null;
 let uploadPreviewData = null;
+let uploadBusy = false;
 
 const IMPORT_KIND_LABELS = { product: "商品", promotion: "优惠活动", kb_doc: "知识文档" };
 
@@ -240,7 +240,7 @@ function renderProductTable() {
       (p) => `<tr>
         <td>${escapeHtml(p.product_id)}</td>
         <td>${escapeHtml(p.name)}</td>
-        <td>${p.promo_price ?? p.price ?? "-"}</td>
+        <td>${p.active_promo_price ?? p.price ?? "-"}</td>
         <td>${escapeHtml(p.material || "-")}</td>
         <td>${(p.size_charts || []).length}档</td>
         <td class="nowrap">
@@ -278,6 +278,8 @@ function openProductEditor(productId = null) {
   setFieldValue("pfCategory", product?.category);
   setFieldValue("pfPrice", product?.price);
   setFieldValue("pfPromoPrice", product?.promo_price);
+  setFieldValue("pfPromoStart", product?.promo_price_start_time?.replace(" ", "T"));
+  setFieldValue("pfPromoEnd", product?.promo_price_end_time?.replace(" ", "T"));
   setFieldValue("pfMaterial", product?.material);
   setFieldValue("pfFitType", product?.fit_type);
   setFieldValue("pfElasticity", product?.elasticity);
@@ -286,12 +288,8 @@ function openProductEditor(productId = null) {
   setFieldValue("pfShipFrom", product?.ship_from);
   setFieldValue("pfShipTime", product?.ship_time);
   setFieldValue("pfSkus", (product?.skus || []).join(", "));
-  document.getElementById("pfReturn").checked = product
-    ? Boolean(product.support_7d_return)
-    : true;
-  document.getElementById("pfInsurance").checked = product
-    ? Boolean(product.has_freight_insurance)
-    : true;
+  setFieldValue("pfReturn", product?.support_7d_return);
+  setFieldValue("pfInsurance", product?.has_freight_insurance);
   document.getElementById("pfSizeCharts").value =
     product && (product.size_charts || []).length
       ? JSON.stringify(product.size_charts, null, 2)
@@ -344,6 +342,8 @@ async function saveProduct() {
       category: document.getElementById("pfCategory").value.trim() || "女装",
       price: parsePriceField("pfPrice"),
       promo_price: parsePriceField("pfPromoPrice"),
+      promo_price_start_time: document.getElementById("pfPromoStart").value || null,
+      promo_price_end_time: document.getElementById("pfPromoEnd").value || null,
       material: document.getElementById("pfMaterial").value.trim() || null,
       fit_type: document.getElementById("pfFitType").value.trim() || null,
       elasticity: document.getElementById("pfElasticity").value.trim() || null,
@@ -351,8 +351,8 @@ async function saveProduct() {
       care_guide: document.getElementById("pfCareGuide").value.trim() || null,
       ship_from: document.getElementById("pfShipFrom").value.trim() || null,
       ship_time: document.getElementById("pfShipTime").value.trim() || null,
-      support_7d_return: document.getElementById("pfReturn").checked,
-      has_freight_insurance: document.getElementById("pfInsurance").checked,
+      support_7d_return: {true: true, false: false}[document.getElementById("pfReturn").value] ?? null,
+      has_freight_insurance: {true: true, false: false}[document.getElementById("pfInsurance").value] ?? null,
       skus: document
         .getElementById("pfSkus")
         .value.split(/[,，、;；]+/)
@@ -430,21 +430,15 @@ function formatFileSize(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
 
-function setUploadFile(file) {
-  uploadSelectedFile = file || null;
-  uploadPreviewData = null;
-  document.getElementById("uploadPreview").innerHTML = "";
-  document.getElementById("uploadPreview").classList.add("hidden");
-  document.getElementById("commitUploadBtn").classList.add("hidden");
-  document.getElementById("uploadMsg").textContent = "";
-  document.getElementById("uploadFileName").textContent = file
-    ? `${file.name}（${formatFileSize(file.size)}）`
-    : "点击选择文件，或把文件拖拽到这里";
-  document.getElementById("previewUploadBtn").disabled = !file;
+function setUploadBusy(busy) {
+  uploadBusy = busy;
+  for (const id of ["uploadFile", "clearUploadBtn", "commitUploadBtn"]) {
+    document.getElementById(id).disabled = busy;
+  }
 }
 
 function resetUpload() {
-  uploadSelectedFile = null;
+  if (uploadBusy) return;
   uploadPreviewData = null;
   const input = document.getElementById("uploadFile");
   if (input) input.value = "";
@@ -453,7 +447,6 @@ function resetUpload() {
   document.getElementById("commitUploadBtn").classList.add("hidden");
   document.getElementById("uploadMsg").textContent = "";
   document.getElementById("uploadFileName").textContent = "点击选择文件，或把文件拖拽到这里";
-  document.getElementById("previewUploadBtn").disabled = false;
 }
 
 async function readJsonResponse(resp) {
@@ -481,7 +474,7 @@ function statusBadge(status) {
     : `<span class="status-badge new">新增</span>`;
 }
 
-function renderUploadPreview(data) {
+function renderUploadReport(data) {
   const box = document.getElementById("uploadPreview");
   const summary = data.summary || {};
   const items = data.items || [];
@@ -496,28 +489,13 @@ function renderUploadPreview(data) {
   </div>`;
 
   if (errors.length) {
-    html += `<div class="preview-errors"><strong>以下行不会导入：</strong><ul>${errors
-      .slice(0, 10)
-      .map((item) => `<li>第 ${item.row} 行：${escapeHtml(item.message)}</li>`)
-      .join("")}${
-      errors.length > 10 ? `<li>…… 另有 ${errors.length - 10} 条错误</li>` : ""
-    }</ul></div>`;
+    html += `<div class="preview-errors"><strong>以下行未通过检查</strong><ul>${errors
+      .map((item) => `<li>第 ${escapeHtml(item.row)} 行 · ${escapeHtml(item.message)}</li>`)
+      .join("")}</ul></div>`;
   }
 
   const shown = items.slice(0, 20);
-  if (shown.length && data.kind === "product") {
-    html += `<div class="table-wrap preview-table"><table><thead><tr><th>状态</th><th>商品ID</th><th>名称</th><th>价格</th><th>变更字段</th></tr></thead><tbody>${shown
-      .map(
-        (row) => `<tr>
-          <td>${statusBadge(row._status)}</td>
-          <td>${escapeHtml(row.product_id)}</td>
-          <td>${escapeHtml(row.name)}</td>
-          <td>${row.promo_price ?? row.price ?? "-"}</td>
-          <td>${escapeHtml((row._changed || []).join("、") || "-")}</td>
-        </tr>`
-      )
-      .join("")}</tbody></table></div>`;
-  } else if (shown.length && data.kind === "promotion") {
+  if (shown.length && data.kind === "promotion") {
     html += `<div class="table-wrap preview-table"><table><thead><tr><th>状态</th><th>活动ID</th><th>名称</th><th>作用域</th><th>有效期</th></tr></thead><tbody>${shown
       .map(
         (row) => `<tr>
@@ -553,17 +531,16 @@ function renderUploadPreview(data) {
   box.classList.remove("hidden");
 }
 
-async function previewUpload() {
-  if (!uploadSelectedFile) {
-    return showToast("请先选择要上传的文件", "error");
-  }
-  const btn = document.getElementById("previewUploadBtn");
-  const oldText = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = "解析中...";
+async function uploadImportFile(file) {
+  if (!file || uploadBusy) return;
+  resetUpload();
+  setUploadBusy(true);
+  document.getElementById("uploadFileName").textContent = `${file.name}（${formatFileSize(file.size)}）`;
+  const message = document.getElementById("uploadMsg");
+  message.textContent = "正在处理文件…";
   try {
     const form = new FormData();
-    form.append("file", uploadSelectedFile);
+    form.append("file", file);
     form.append(
       "default_scope",
       document.getElementById("uploadDocScope").value.trim() || "global"
@@ -572,32 +549,35 @@ async function previewUpload() {
       "default_category",
       document.getElementById("uploadDocCategory").value || "policy"
     );
-    const resp = await fetch("/api/import/preview", { method: "POST", body: form });
+    const resp = await fetch("/api/import/upload", { method: "POST", body: form });
     const data = await readJsonResponse(resp);
-    uploadPreviewData = data;
-    renderUploadPreview(data);
-    document.getElementById("uploadMsg").textContent = `已解析：${data.filename} · ${
-      IMPORT_KIND_LABELS[data.kind] || data.kind
-    }`;
-    document
-      .getElementById("commitUploadBtn")
-      .classList.toggle("hidden", !(data.items || []).length);
+    renderUploadReport(data);
+    if (data.kind === "product") {
+      message.textContent = data.imported ? `已导入 ${data.imported} 条商品` : "没有商品入库";
+      if (data.imported) {
+        await loadProducts().catch((err) => showToast(`商品已入库，列表刷新失败：${err.message}`, "error"));
+      }
+    } else {
+      uploadPreviewData = data;
+      message.textContent = `${data.filename} · 等待确认导入`;
+      document.getElementById("commitUploadBtn").classList.toggle("hidden", !(data.items || []).length);
+    }
   } catch (err) {
-    uploadPreviewData = null;
-    showToast(`解析失败：${err.message}`, "error");
+    message.textContent = `文件处理失败 · ${err.message}`;
+    showToast(message.textContent, "error");
   } finally {
-    btn.disabled = false;
-    btn.textContent = oldText;
+    setUploadBusy(false);
   }
 }
 
 async function commitUpload() {
+  if (uploadBusy) return;
   if (!uploadPreviewData) {
     return showToast("请先解析并预览文件", "error");
   }
   const btn = document.getElementById("commitUploadBtn");
   const oldText = btn.textContent;
-  btn.disabled = true;
+  setUploadBusy(true);
   btn.textContent = "导入中...";
   try {
     const res = await api("/api/import/commit", {
@@ -620,7 +600,7 @@ async function commitUpload() {
   } catch (err) {
     showToast(`导入失败：${err.message}`, "error");
   } finally {
-    btn.disabled = false;
+    setUploadBusy(false);
     btn.textContent = oldText;
   }
 }
@@ -1067,6 +1047,7 @@ function startGlobalHandoffPolling() {
 
 function bridgeStatusLabel(bridge, online) {
   const status = bridge?.status;
+  if (status === "running" && !online) return "心跳已超时";
   const map = {
     running: "运行中",
     stopped: "已停止",
@@ -1089,16 +1070,18 @@ function renderLiveOutbox(items) {
     .map((item) => {
       const reply = String(item.reply || "").trim();
       const canSend = Boolean(reply);
+      const actions = item.status === "pending" ? `
+          <button class="btn small pdd-primary" data-action="send" data-id="${item.id}" ${canSend ? "" : "disabled"}>发送</button>
+          <button class="btn small" data-action="skip" data-id="${item.id}">忽略</button>`
+        : escapeHtml(item.status === "uncertain" ? "请核对拼多多会话" : "人工接待");
       return `<tr>
         <td>${escapeHtml(String(item.created_at || "").replace("T", " "))}</td>
         <td>${escapeHtml(item.conv_title || "-")}</td>
         <td>${escapeHtml(item.buyer_message || "")}</td>
         <td>${escapeHtml(reply || "（需人工撰写）")}</td>
-        <td>${escapeHtml(item.intent || "-")} · ${item.confidence == null ? "—" : Number(item.confidence).toFixed(2)}</td>
-        <td class="nowrap">
-          <button class="btn small pdd-primary" data-action="send" data-id="${item.id}" ${canSend ? "" : "disabled"}>发送</button>
-          <button class="btn small" data-action="skip" data-id="${item.id}">忽略</button>
-        </td>
+        <td>${escapeHtml(item.intent || "-")} · ${item.confidence == null ? "—" : Number(item.confidence).toFixed(2)}
+          ${item.reason ? `<div>${escapeHtml(item.reason)}</div>` : ""}</td>
+        <td class="nowrap">${actions}</td>
       </tr>`;
     })
     .join("");
@@ -1129,7 +1112,7 @@ async function loadLive() {
   try {
     const [status, outbox, events] = await Promise.all([
       api("/api/pdd/status"),
-      api("/api/pdd/outbox?status=pending&limit=20"),
+      api("/api/pdd/outbox?status=review&limit=20"),
       api("/api/pdd/events?limit=20"),
     ]);
     const bridge = status.bridge || {};
@@ -1144,7 +1127,7 @@ async function loadLive() {
       ? "开启（白名单）"
       : "关闭（人工确认）";
     document.getElementById("livePendingCount").textContent =
-      (status.outbox?.pending || 0) + (status.outbox?.needs_human || 0);
+      (status.outbox?.pending || 0) + (status.outbox?.needs_human || 0) + (status.outbox?.uncertain || 0);
     document.getElementById("liveSentCount").textContent = status.outbox?.sent || 0;
     renderHandoffUI(status.handoff_convs || [], bridge);
     renderLiveOutbox(outbox.items || []);
@@ -1379,7 +1362,7 @@ document.getElementById("productTable").addEventListener("click", (event) => {
 
 // --- File upload import ---
 document.getElementById("uploadFile").addEventListener("change", (event) => {
-  setUploadFile(event.target.files?.[0] || null);
+  uploadImportFile(event.target.files?.[0]);
 });
 const uploadDropEl = document.getElementById("uploadDrop");
 ["dragenter", "dragover"].forEach((eventName) => {
@@ -1395,10 +1378,8 @@ const uploadDropEl = document.getElementById("uploadDrop");
   });
 });
 uploadDropEl.addEventListener("drop", (event) => {
-  const file = event.dataTransfer?.files?.[0];
-  if (file) setUploadFile(file);
+  uploadImportFile(event.dataTransfer?.files?.[0]);
 });
-document.getElementById("previewUploadBtn").addEventListener("click", previewUpload);
 document.getElementById("commitUploadBtn").addEventListener("click", commitUpload);
 document.getElementById("clearUploadBtn").addEventListener("click", resetUpload);
 

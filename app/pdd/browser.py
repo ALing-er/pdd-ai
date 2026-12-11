@@ -110,6 +110,49 @@ def _port_of(cdp_url: str) -> int:
         return 9222
 
 
+def _cdp_endpoint(cfg: PddSettings) -> str:
+    if not _is_local_cdp(cfg.cdp_url):
+        return cfg.cdp_url
+    try:
+        response = _cdp_version(cfg, timeout=5)
+        response.raise_for_status()
+        return response.json()["webSocketDebuggerUrl"]
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        raise BrowserError(f"无法获取本机 Edge 的 CDP WebSocket 地址：{cfg.cdp_url}") from exc
+
+
+def page_target_id(page: Page) -> str:
+    session = page.context.new_cdp_session(page)
+    try:
+        return str(session.send("Target.getTargetInfo")["targetInfo"]["targetId"])
+    finally:
+        session.detach()
+
+
+def open_send_page(cfg: PddSettings, source_target: str) -> tuple[Playwright, Page]:
+    """Open an owned send tab alongside the exact primary page in its browser context."""
+    endpoint = _cdp_endpoint(cfg)
+    pw = sync_playwright().start()
+    page = None
+    try:
+        remote = pw.chromium.connect_over_cdp(endpoint, timeout=8_000)
+        for context in remote.contexts:
+            for candidate in context.pages:
+                if page_target_id(candidate) == source_target:
+                    page = context.new_page()
+                    page.goto(cfg.chat_url, wait_until="domcontentloaded", timeout=8_000)
+                    watcher.install(page, cfg)
+                    return pw, page
+        raise BrowserError("主聊天页不在当前 Edge 会话中")
+    except Exception:
+        try:
+            if page is not None:
+                page.close()
+        finally:
+            pw.stop()
+        raise
+
+
 class Attached:
     """一次 CDP 附着的句柄。关闭时只断开连接，不关用户的浏览器。"""
 
@@ -144,16 +187,7 @@ def connect(cfg: PddSettings, *, autolaunch: bool | None = None) -> Attached:
                 "请检查是否已有同 profile 的 Edge 在运行。"
             )
 
-    endpoint = cfg.cdp_url
-    if _is_local_cdp(endpoint):
-        # 直取本机调试地址，避免 Playwright 再通过系统代理请求 /json/version。
-        try:
-            response = _cdp_version(cfg, timeout=5)
-            response.raise_for_status()
-            endpoint = response.json()["webSocketDebuggerUrl"]
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-            raise BrowserError(f"无法获取本机 Edge 的 CDP WebSocket 地址：{cfg.cdp_url}") from exc
-
+    endpoint = _cdp_endpoint(cfg)
     pw = sync_playwright().start()
     try:
         browser = pw.chromium.connect_over_cdp(endpoint)

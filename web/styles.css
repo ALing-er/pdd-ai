@@ -527,6 +527,7 @@ th { background: #f9fafb; color: #374151; }
   font-size: 12px;
   line-height: 1.6;
 }
+.preview-errors ul { max-height: 210px; overflow: auto; }
 .preview-table { max-height: 260px; }
 .search-input { width: 180px; padding: 6px 9px; }
 .form-grid {

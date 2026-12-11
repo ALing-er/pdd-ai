@@ -1,7 +1,6 @@
 """统一文件导入：商品、优惠活动、政策/规则知识文档。
 
-支持 .xlsx / .csv / .json / .md / .txt，流程为「解析预览 -> 用户确认 -> 写入 SQLite」。
-所有解析结果都先返回差异（新增/更新/错误行），避免直接覆盖线上数据。
+支持 .xlsx / .csv / .json / .md / .txt。解析与写入分开，商品可在上传时连续完成这两步。
 """
 
 from __future__ import annotations
@@ -10,9 +9,11 @@ import csv
 import hashlib
 import io
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
+from zipfile import BadZipFile
 
 from . import db
 
@@ -38,6 +39,10 @@ PRODUCT_NUMBER_FIELDS: dict[str, tuple[str, ...]] = {
     "price": ("price", "日常价", "售价", "原价"),
     "promo_price": ("promo_price", "活动价", "促销价", "现价"),
 }
+PRODUCT_TIME_FIELDS = {
+    "promo_price_start_time": ("promo_price_start_time", "活动价开始时间"),
+    "promo_price_end_time": ("promo_price_end_time", "活动价结束时间"),
+}
 PRODUCT_BOOL_FIELDS: dict[str, tuple[str, ...]] = {
     "support_7d_return": ("support_7d_return", "七天无理由", "7天无理由", "支持七天无理由"),
     "has_freight_insurance": ("has_freight_insurance", "运费险", "是否运费险"),
@@ -48,6 +53,7 @@ PRODUCT_DB_FIELDS = [
     "category",
     "price",
     "promo_price",
+    *PRODUCT_TIME_FIELDS,
     "material",
     "fit_type",
     "elasticity",
@@ -92,7 +98,7 @@ def _to_float(value: Any) -> float | None:
     return float(match.group()) if match else None
 
 
-def _to_bool(value: Any, default: bool = True) -> bool:
+def _to_bool(value: Any, default: bool | None = True) -> bool | None:
     if value is None or str(value).strip() == "":
         return default
     if isinstance(value, bool):
@@ -100,7 +106,9 @@ def _to_bool(value: Any, default: bool = True) -> bool:
     text = str(value).strip().lower()
     if text in {"否", "不支持", "无", "不含", "不赠送", "0", "false", "no", "n"}:
         return False
-    return text in {"1", "true", "yes", "y", "是", "支持", "有", "包含", "含", "赠送"}
+    if text in {"1", "true", "yes", "y", "是", "支持", "有", "包含", "含", "赠送"}:
+        return True
+    return default
 
 
 def _to_text(value: Any) -> str:
@@ -123,7 +131,7 @@ def _split_list(value: Any) -> list[str]:
 # ---------------------------------------------------------------------------
 # 文件读取
 # ---------------------------------------------------------------------------
-def _read_csv(content: bytes) -> tuple[list[dict[str, Any]], list[str]]:
+def _read_csv(content: bytes) -> tuple[list[tuple[int, dict[str, Any]]], list[str]]:
     text = None
     for encoding in ("utf-8-sig", "gb18030"):
         try:
@@ -134,31 +142,39 @@ def _read_csv(content: bytes) -> tuple[list[dict[str, Any]], list[str]]:
     if text is None:
         raise ValueError("CSV 编码无法识别，请另存为 UTF-8 编码后再上传")
 
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
+    reader = csv.reader(io.StringIO(text, newline=""))
+    headers = [name.strip() for name in next(reader, [])]
+    if not headers:
         raise ValueError("CSV 文件为空或缺少表头")
-    headers = [str(name).strip() for name in reader.fieldnames if name is not None]
-    rows: list[dict[str, Any]] = []
-    for row in reader:
-        if not isinstance(row, dict):
-            continue
-        cleaned = {str(k).strip(): v for k, v in row.items() if k is not None}
-        if any(_to_text(v) for v in cleaned.values()):
-            rows.append(cleaned)
+    rows: list[tuple[int, dict[str, Any]]] = []
+    while True:
+        row_no = reader.line_num + 1
+        values = next(reader, None)
+        if values is None:
+            break
+        row = dict(zip(headers, values))
+        if any(_to_text(value) for value in row.values()):
+            rows.append((row_no, row))
     return rows, headers
 
 
-def _read_xlsx(content: bytes) -> tuple[list[dict[str, Any]], list[str]]:
+def _read_xlsx(content: bytes) -> tuple[list[tuple[int, dict[str, Any]]], list[str]]:
     try:
         from openpyxl import load_workbook
+        from openpyxl.utils.exceptions import InvalidFileException
     except ImportError as exc:  # pragma: no cover - 依赖缺失时的友好提示
         raise ImportError(
             "服务器缺少 openpyxl，暂时无法解析 Excel。请在项目虚拟环境执行 "
             "pip install openpyxl，或先把表格另存为 CSV 再上传。"
         ) from exc
 
-    workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
     try:
+        workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    except (BadZipFile, InvalidFileException) as exc:
+        raise ValueError("无法读取 Excel 文件，请检查文件是否为有效的 .xlsx 工作簿") from exc
+    try:
+        if not workbook.sheetnames:
+            raise ValueError("Excel 文件里没有工作表")
         sheet = workbook[workbook.sheetnames[0]]
         rows_iter = sheet.iter_rows(values_only=True)
         try:
@@ -172,8 +188,8 @@ def _read_xlsx(content: bytes) -> tuple[list[dict[str, Any]], list[str]]:
         if not any(headers):
             raise ValueError("Excel 第一行必须是表头，例如 product_id / name / price")
 
-        rows: list[dict[str, Any]] = []
-        for values in rows_iter:
+        rows: list[tuple[int, dict[str, Any]]] = []
+        for row_no, values in enumerate(rows_iter, start=2):
             if values is None:
                 continue
             row: dict[str, Any] = {}
@@ -182,7 +198,7 @@ def _read_xlsx(content: bytes) -> tuple[list[dict[str, Any]], list[str]]:
                     continue
                 row[header] = values[index] if index < len(values) else None
             if any(_to_text(value) for value in row.values()):
-                rows.append(row)
+                rows.append((row_no, row))
         return rows, headers
     finally:
         workbook.close()
@@ -207,12 +223,12 @@ def _read_json(content: bytes) -> list[dict[str, Any]]:
         raise ValueError(f"JSON 格式错误：第 {exc.lineno} 行 {exc.msg}") from exc
 
     if isinstance(data, list):
-        return [item for item in data if isinstance(item, dict)]
+        return [item if isinstance(item, dict) else {} for item in data]
     if isinstance(data, dict):
         for key in ("products", "promotions", "docs", "documents", "items", "data"):
             value = data.get(key)
             if isinstance(value, list):
-                return [item for item in value if isinstance(item, dict)]
+                return [item if isinstance(item, dict) else {} for item in value]
         return [data]
     raise ValueError("JSON 顶层必须是对象或数组")
 
@@ -234,10 +250,14 @@ def _filename_hint(filename: str) -> str | None:
 def _detect_tabular_kind(headers: list[str], filename: str) -> str:
     keys = {_norm_key(header) for header in headers if _norm_key(header)}
     product_ids = {_norm_key(alias) for alias in PRODUCT_ID_ALIASES}
-    if keys & product_ids:
+    if keys & (product_ids - {"id"}):
         return "product"
     if keys & {_norm_key(alias) for alias in PROMO_ID_ALIASES}:
         return "promotion"
+    if {"title", "content"} <= keys:
+        return "kb_doc"
+    if "id" in keys:
+        return "product"
     if ("name" in keys or "商品名称" in keys) and ("price" in keys or "日常价" in keys or "售价" in keys):
         return "product"
     hint = _filename_hint(filename)
@@ -252,13 +272,17 @@ def _detect_tabular_kind(headers: list[str], filename: str) -> str:
 def _detect_json_kind(items: list[dict[str, Any]], filename: str) -> str:
     if not items:
         raise ValueError("JSON 数组中没有可导入的对象")
-    keys = {_norm_key(key) for item in items[:5] for key in item.keys()}
-    if keys & {_norm_key(alias) for alias in PRODUCT_ID_ALIASES}:
+    sample = [item for item in items if item][:5]
+    keys = {_norm_key(key) for item in sample for key in item}
+    product_ids = {_norm_key(alias) for alias in PRODUCT_ID_ALIASES}
+    if keys & (product_ids - {"id"}):
         return "product"
     if keys & {_norm_key(alias) for alias in PROMO_ID_ALIASES}:
         return "promotion"
     if {"title", "content"} <= keys:
         return "kb_doc"
+    if "id" in keys:
+        return "product"
     hint = _filename_hint(filename)
     if hint:
         return hint
@@ -271,6 +295,38 @@ def _detect_json_kind(items: list[dict[str, Any]], filename: str) -> str:
 # ---------------------------------------------------------------------------
 # 记录标准化
 # ---------------------------------------------------------------------------
+_SIZE_CHART_METRICS = (
+    "height_min", "height_max", "weight_min_jin", "weight_max_jin",
+    "chest_cm", "length_cm", "shoulder_cm", "waist_cm",
+)
+
+
+def _normalize_size_charts(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError("尺码表不是合法的 JSON 数组") from exc
+    if not isinstance(raw, list):
+        raise ValueError("尺码表必须是 JSON 数组")
+
+    charts = []
+    for chart in raw:
+        label = _to_text(chart.get("size_label")) if isinstance(chart, dict) else ""
+        if not label:
+            raise ValueError("尺码表缺少尺码名称（size_label）")
+        normalized: dict[str, Any] = {"size_label": label, "fit_note": _to_text(chart.get("fit_note")) or None}
+        for field in _SIZE_CHART_METRICS:
+            metric = chart.get(field)
+            if metric not in (None, ""):
+                value = _to_float(metric)
+                if value is None or not math.isfinite(value):
+                    raise ValueError(f"尺码 {label} 的 {field} 不是有效数字")
+                normalized[field] = value
+        charts.append(normalized)
+    return charts
+
+
 def _normalize_product(row: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
     norm = {_norm_key(key): value for key, value in row.items()}
     product_id = _to_text(_get(norm, *PRODUCT_ID_ALIASES))
@@ -294,8 +350,8 @@ def _normalize_product(row: dict[str, Any]) -> tuple[dict[str, Any] | None, str 
         "care_guide": None,
         "ship_from": None,
         "ship_time": None,
-        "support_7d_return": True,
-        "has_freight_insurance": True,
+        "support_7d_return": None,
+        "has_freight_insurance": None,
         "skus": [],
     }
 
@@ -307,13 +363,24 @@ def _normalize_product(row: dict[str, Any]) -> tuple[dict[str, Any] | None, str 
     for field, aliases in PRODUCT_NUMBER_FIELDS.items():
         raw = _get(norm, *aliases)
         if raw not in (None, ""):
+            value = _to_float(raw)
+            if value is None or not math.isfinite(value):
+                return None, f"{aliases[1]}不是有效数字"
             provided.append(field)
-            item[field] = _to_float(raw)
+            item[field] = value
     for field, aliases in PRODUCT_BOOL_FIELDS.items():
         raw = _get(norm, *aliases)
         if raw not in (None, ""):
             provided.append(field)
-            item[field] = _to_bool(raw, True)
+            item[field] = _to_bool(raw, None)
+    for field, aliases in PRODUCT_TIME_FIELDS.items():
+        raw = _get(norm, *aliases)
+        if raw is not None:
+            try:
+                item[field] = db.normalize_catalog_time(raw)
+            except ValueError:
+                return None, f"{aliases[1]}格式无效，请使用 YYYY-MM-DD HH:MM:SS"
+            provided.append(field)
 
     skus_raw = _get(norm, "skus", "规格", "sku", "可选规格")
     if skus_raw not in (None, ""):
@@ -322,18 +389,10 @@ def _normalize_product(row: dict[str, Any]) -> tuple[dict[str, Any] | None, str 
 
     charts_raw = _get(norm, "size_charts", "尺码表", "尺码参考")
     if charts_raw not in (None, ""):
-        if isinstance(charts_raw, str):
-            try:
-                charts_raw = json.loads(charts_raw)
-            except json.JSONDecodeError:
-                return None, "尺码表（size_charts）不是合法的 JSON 数组"
-        if not isinstance(charts_raw, list):
-            return None, "尺码表（size_charts）必须是 JSON 数组"
-        charts = [
-            chart
-            for chart in charts_raw
-            if isinstance(chart, dict) and _to_text(chart.get("size_label"))
-        ]
+        try:
+            charts = _normalize_size_charts(charts_raw)
+        except ValueError as exc:
+            return None, str(exc)
         if charts:
             item["size_charts"] = charts
 
@@ -539,18 +598,16 @@ def build_preview(
         sections = _split_markdown(text, filename)
         prefix = _file_prefix(filename)
         rows = [
-            {"title": title, "content": body, "doc_id": f"{prefix}_{index:03d}"}
+            (index, {"title": title, "content": body, "doc_id": f"{prefix}_{index:03d}"})
             for index, (title, body) in enumerate(sections, start=1)
         ]
-        first_row = 1
     elif extension == ".json":
-        rows = _read_json(content)
-        kind = _detect_json_kind(rows, filename)
-        first_row = 1
+        records = _read_json(content)
+        kind = _detect_json_kind(records, filename)
+        rows = list(enumerate(records, start=1))
     else:
         rows, headers = _read_csv(content) if extension == ".csv" else _read_xlsx(content)
         kind = _detect_tabular_kind(headers, filename)
-        first_row = 2
 
     if len(rows) > MAX_ITEMS:
         raise ValueError(f"单次最多导入 {MAX_ITEMS} 条，请拆分文件后重试。")
@@ -561,8 +618,7 @@ def build_preview(
     if kind == "product":
         existing = {product["product_id"]: product for product in db.list_products()}
         seen: set[str] = set()
-        for offset, row in enumerate(rows):
-            row_no = first_row + offset
+        for row_no, row in rows:
             item, error = _normalize_product(row)
             if error:
                 errors.append({"row": row_no, "message": error})
@@ -574,6 +630,7 @@ def build_preview(
                 continue
             seen.add(product_id)
             current = existing.get(product_id)
+            item["_row"] = row_no
             item["_status"] = "update" if current else "new"
             item["_changed"] = (
                 _changed_fields(current, item, item.get("_provided")) if current else []
@@ -583,8 +640,7 @@ def build_preview(
     elif kind == "promotion":
         existing = {promo["promo_id"]: promo for promo in db.list_promotions(active_only=False)}
         seen = set()
-        for offset, row in enumerate(rows):
-            row_no = first_row + offset
+        for row_no, row in rows:
             item, error = _normalize_promotion(row)
             if error:
                 errors.append({"row": row_no, "message": error})
@@ -605,13 +661,12 @@ def build_preview(
     else:
         existing = {doc["doc_id"]: doc for doc in db.list_kb_docs(active_only=False)}
         prefix = _file_prefix(filename)
-        for offset, row in enumerate(rows):
-            row_no = first_row + offset
+        for index, (row_no, row) in enumerate(rows, start=1):
             item, error = _normalize_kb_item(
                 row,
                 scope=default_scope,
                 category=default_category,
-                doc_id=f"{prefix}_{offset + 1:03d}",
+                doc_id=f"{prefix}_{index:03d}",
             )
             if error:
                 errors.append({"row": row_no, "message": error})
@@ -637,6 +692,53 @@ def build_preview(
 # ---------------------------------------------------------------------------
 # 确认导入
 # ---------------------------------------------------------------------------
+def _commit_products(items: list[dict[str, Any]], overwrite: bool) -> dict[str, Any]:
+    added = updated = skipped = 0
+    errors = []
+    with db.write_transaction() as conn:
+        for index, item in enumerate(items, start=1):
+            row_no = item.get("_row", index)
+            product_id = _to_text(item.get("product_id"))
+            name = _to_text(item.get("name"))
+            if not product_id or not name:
+                errors.append({"row": row_no, "message": "缺少商品ID或商品名称"})
+                continue
+            current = db.get_product(product_id, connection=conn)
+            if not overwrite and current:
+                skipped += 1
+                continue
+
+            charts = item.get("size_charts")
+            if charts not in (None, ""):
+                try:
+                    charts = _normalize_size_charts(charts)
+                except ValueError as exc:
+                    errors.append({"row": row_no, "message": str(exc)})
+                    continue
+
+            payload = dict(current or {})
+            provided = item.get("_provided") or PRODUCT_DB_FIELDS
+            for field in provided:
+                if field in PRODUCT_DB_FIELDS and field in item:
+                    payload[field] = item[field]
+            payload["product_id"] = product_id
+            payload["name"] = name
+            payload["category"] = payload.get("category") or "女装"
+            payload["skus"] = payload.get("skus") or []
+            try:
+                db.upsert_product(payload, connection=conn)
+            except ValueError:
+                errors.append({"row": row_no, "message": "活动价有效时间无效，请检查开始和结束时间"})
+                continue
+            if charts:
+                db.replace_size_charts(product_id, charts, connection=conn)
+            if current is None:
+                added += 1
+            else:
+                updated += 1
+    return {"imported": added + updated, "new": added, "update": updated, "skipped": skipped, "errors": errors}
+
+
 def commit_import(
     kind: str,
     items: list[dict[str, Any]],
@@ -646,61 +748,14 @@ def commit_import(
     """把预览确认后的数据写入 SQLite。"""
     if kind not in {"product", "promotion", "kb_doc"}:
         raise ValueError("未知的导入类型")
+    if kind == "product":
+        return _commit_products(items, overwrite)
 
     imported = 0
     skipped = 0
     errors: list[dict[str, Any]] = []
 
-    if kind == "product":
-        for index, item in enumerate(items, start=1):
-            product_id = _to_text(item.get("product_id"))
-            name = _to_text(item.get("name"))
-            if not product_id or not name:
-                errors.append({"row": index, "message": "缺少商品ID或商品名称"})
-                continue
-            current = db.get_product(product_id)
-            if not overwrite and current:
-                skipped += 1
-                continue
-
-            payload: dict[str, Any] = {
-                "product_id": product_id,
-                "name": name,
-                "category": "女装",
-                "price": None,
-                "promo_price": None,
-                "material": None,
-                "fit_type": None,
-                "elasticity": None,
-                "thickness": None,
-                "care_guide": None,
-                "ship_from": None,
-                "ship_time": None,
-                "support_7d_return": True,
-                "has_freight_insurance": True,
-                "skus": [],
-            }
-            if current:
-                # 更新时只覆盖文件中实际提供的列，避免缺失列被清空
-                payload.update(
-                    {field: current.get(field) for field in PRODUCT_DB_FIELDS}
-                )
-            provided = item.get("_provided") or PRODUCT_DB_FIELDS
-            for field in provided:
-                if field in PRODUCT_DB_FIELDS and field in item:
-                    payload[field] = item[field]
-            payload["product_id"] = product_id
-            payload["name"] = name
-            payload["category"] = payload.get("category") or "女装"
-            payload["skus"] = payload.get("skus") or []
-
-            db.upsert_product(payload)
-            charts = item.get("size_charts")
-            if isinstance(charts, list) and charts:
-                db.replace_size_charts(product_id, charts)
-            imported += 1
-
-    elif kind == "promotion":
+    if kind == "promotion":
         existing_promos = {
             promo["promo_id"]: promo for promo in db.list_promotions(active_only=False)
         }

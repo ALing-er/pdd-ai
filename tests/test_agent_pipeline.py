@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
+from openpyxl import Workbook
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
@@ -15,7 +21,9 @@ from app import db  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.kb_loader import import_products_list, load_kb_from_disk  # noqa: E402
 from app.main import app  # noqa: E402
-from app.retriever import HybridRetriever  # noqa: E402
+from app.pdd.policy import AutoSendPolicy  # noqa: E402
+from app.pdd.settings import PddSettings  # noqa: E402
+from app.retriever import HybridRetriever, get_cached_retriever  # noqa: E402
 from app.tools import check_guardrails, parse_body_metrics, recommend_size  # noqa: E402
 from eval.run_eval import evaluate_config  # noqa: E402
 
@@ -147,6 +155,121 @@ class CopilotPipelineTests(unittest.TestCase):
                     self.assertEqual(client.get("/api/products").json()["items"], [])
                     self.assertEqual(client.post("/api/kb/reload").status_code, 200)
                     self.assertIn(product_id, [p["product_id"] for p in client.get("/api/products").json()["items"]])
+
+    def test_upload_imports_valid_excel_rows_and_reports_original_row_numbers(self) -> None:
+        db.upsert_product({"product_id": "IMPORT-EXISTING", "name": "旧商品名", "material": "原面料", "extra": {"note": "保留"}})
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["商品ID", "商品名称", "日常价", "尺码表"])
+        sheet.append(["IMPORT-NEW-1", "测试商品一", 89, '[{"size_label":"M","height_min":160}]'])
+        sheet.append([])
+        sheet.append(["IMPORT-NEW-1", "重复商品", 98])
+        sheet.append(["IMPORT-EXISTING", "新商品名", 69])
+        sheet.append([None, "缺少编号", 39])
+        sheet.append(["IMPORT-NO-NAME", None, 45])
+        sheet.append(["IMPORT-NEW-2", "测试商品二", 99])
+        sheet.append(["IMPORT-BAD-SIZE", "尺码错误", 99, '[{"size_label":"M","chest_cm":"待核对"}]'])
+        content = BytesIO()
+        workbook.save(content)
+
+        with TestClient(app) as client:
+            previous_index = get_cached_retriever()
+            upload = {"file": ("混合商品表.xlsx", content.getvalue())}
+            result = client.post("/api/import/upload", files=upload)
+            self.assertEqual(result.status_code, 200, result.text)
+            result = result.json()
+            self.assertEqual(result["imported"], 3)
+            self.assertEqual(result["summary"], {"total": 7, "new": 2, "update": 1, "error": 4})
+            self.assertEqual([err["row"] for err in result["errors"]], [4, 6, 7, 9])
+
+            self.assertEqual(db.get_product("IMPORT-NEW-1")["price"], 89)
+            self.assertEqual(db.get_size_charts("IMPORT-NEW-1")[0]["height_min"], 160)
+            existing = db.get_product("IMPORT-EXISTING")
+            self.assertEqual((existing["name"], existing["price"], existing["material"]), ("新商品名", 69, "原面料"))
+            self.assertEqual(existing["extra"], {"note": "保留"})
+            self.assertIsNotNone(db.get_product("IMPORT-NEW-2"))
+            self.assertIsNone(db.get_product("IMPORT-NO-NAME"))
+            self.assertIsNone(db.get_product("IMPORT-BAD-SIZE"))
+            self.assertIsNot(get_cached_retriever(), previous_index)
+
+            result = client.post("/api/import/upload", files=upload).json()
+            self.assertEqual(result["summary"], {"total": 7, "new": 0, "update": 3, "error": 4})
+            self.assertEqual(len(db.get_size_charts("IMPORT-NEW-1")), 1)
+
+    def test_upload_retains_document_confirmation_and_standalone_product_preview(self) -> None:
+        with TestClient(app) as client:
+            doc = client.post("/api/import/upload", files={"file": ("规则.md", "## 上传测试规则\n测试内容".encode())})
+            self.assertEqual(doc.status_code, 200, doc.text)
+            preview = doc.json()
+            self.assertEqual(preview["kind"], "kb_doc")
+            self.assertNotIn(preview["items"][0]["doc_id"], {row["doc_id"] for row in db.list_kb_docs()})
+            confirmation = client.post("/api/import/commit", json={"kind": "kb_doc", "items": preview["items"]})
+            self.assertEqual(confirmation.json()["imported"], 1)
+            doc_json = client.post("/api/import/upload", files={
+                "file": ("docs.json", b'[{"id":"DOC-TEST","title":"Rule","content":"Keep as preview"}]'),
+            }).json()
+            self.assertEqual(doc_json["kind"], "kb_doc")
+            self.assertIsNone(db.get_product("DOC-TEST"))
+
+            product = client.post("/api/import/preview", files={"file": ("products.csv", b"product_id,name\nPREVIEW-ONLY,Preview Only\n")})
+            self.assertEqual(product.json()["summary"]["new"], 1)
+            self.assertIsNone(db.get_product("PREVIEW-ONLY"))
+
+    def test_missing_product_benefits_stay_unknown_and_require_review(self) -> None:
+        with TestClient(app) as client:
+            response = client.post("/api/import/upload", files={
+                "file": ("products.csv", b"product_id,name\nUNKNOWN-BENEFITS,Fixture\n"),
+            })
+            self.assertEqual(response.json()["imported"], 1)
+            saved = db.get_product("UNKNOWN-BENEFITS")
+            self.assertIsNone(saved["has_freight_insurance"])
+            self.assertIsNone(saved["support_7d_return"])
+            chunk = next(c for c in get_cached_retriever().chunks if c["doc_id"] == "prod_UNKNOWN-BENEFITS")
+            self.assertIn("运费险：待核实", chunk["content"])
+            with patch("app.agent._call_llm") as model:
+                result = client.post("/api/assist", json={
+                    "product_id": saved["product_id"], "buyer_message": "这款支持七天无理由和运费险吗？",
+                }).json()
+            model.assert_not_called()
+            self.assertTrue(result["handoff_suggested"])
+            self.assertIn("还需要核实", result["reply"])
+
+    def test_limited_product_price_appears_only_inside_its_window(self) -> None:
+        db.upsert_product({"product_id": "UNTIMED", "name": "旧商品", "price": 100, "promo_price": 80})
+        db.upsert_product({
+            "product_id": "TIMED", "name": "限时商品", "price": 100, "promo_price": 59,
+            "promo_price_start_time": "2031-06-01T10:00:00", "promo_price_end_time": "2031-06-01 11:00:00",
+        })
+        windows = (("09:59:59", False), ("10:00:00", True), ("11:00:00", True), ("11:00:01", False))
+        for clock, active in windows:
+            with self.subTest(clock=clock):
+                chunks = {c["doc_id"]: c["content"] for c in get_cached_retriever(now_str=f"2031-06-01 {clock}").chunks}
+                self.assertEqual("当前活动价：59" in chunks["prod_TIMED"], active)
+                self.assertNotIn("当前活动价", chunks["prod_UNTIMED"])
+                self.assertIn("日常价：100", chunks["prod_UNTIMED"])
+
+    def test_restarting_preserves_changes_and_deletions_to_bundled_kb(self) -> None:
+        with TestClient(app) as client:
+            promo = next(p for p in db.list_promotions(False) if p["promo_id"] == "PROMO_2026_WINTER")
+            changed = "保留操作员修改的活动说明"
+            self.assertEqual(client.post("/api/promotions", json={**promo, "description": changed}).status_code, 200)
+            self.assertEqual(client.delete("/api/kb/custom_faq_greeting").status_code, 200)
+        with TestClient(app):
+            self.assertEqual(next(p for p in db.list_promotions(False) if p["promo_id"] == promo["promo_id"])["description"], changed)
+            self.assertNotIn("custom_faq_greeting", {row["doc_id"] for row in db.list_kb_docs(False)})
+
+    def test_model_timeout_produces_visible_draft_and_disables_autosend(self) -> None:
+        with TestClient(app) as client, patch.multiple(settings, llm_base_url="https://mock.invalid", llm_api_key="test", llm_model="mock"):
+            with patch("app.agent.httpx.Client.post", side_effect=httpx.ReadTimeout("fixture timeout")) as model:
+                # Use request() so the mock only intercepts the outbound model call.
+                result = client.request("POST", "/api/assist", json={"buyer_message": "您好客服，请问现在有人在吗？"}).json()
+            self.assertEqual(model.call_count, 1)
+            self.assertEqual((result["mode"], result["llm_error"]), ("template", "模型请求超时"))
+            self.assertTrue(result["handoff_suggested"])
+            self.assertEqual(db.get_session(result["session_id"])["llm_error"], "模型请求超时")
+            cfg = PddSettings()
+            cfg.auto_send = True
+            self.assertEqual(AutoSendPolicy(cfg).check(result, conv_key="uid:test").action, "pending")
 
     def test_body_metrics_and_size_recommendation(self) -> None:
         m1 = parse_body_metrics("1米65 55kg 喜欢宽松")
@@ -362,6 +485,80 @@ class CopilotPipelineTests(unittest.TestCase):
 
         del_resp = client.delete(f"/api/kb/{doc_id}")
         self.assertEqual(del_resp.status_code, 200)
+
+    def test_index_reuse_and_refresh_after_catalog_writes(self) -> None:
+        now = "2031-06-01 09:00:00"
+        with TestClient(app) as client:
+            first = get_cached_retriever(now_str=now)
+            db.save_feedback(1, 5, "不影响知识库")
+            self.assertIs(get_cached_retriever(now_str=now), first)
+
+            response = client.post("/api/products", json={"product_id": "CACHE-TEST", "name": "索引测试款"})
+            self.assertEqual(response.status_code, 200)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                refreshed = list(pool.map(lambda _: get_cached_retriever(now_str=now), range(4)))
+            second = refreshed[0]
+            self.assertIsNot(second, first)
+            self.assertTrue(all(index is second for index in refreshed))
+            self.assertTrue(any(chunk["doc_id"] == "prod_CACHE-TEST" for chunk in second.chunks))
+
+            subprocess.run(
+                [sys.executable, "-c", "import sqlite3, sys\n"
+                 "with sqlite3.connect(sys.argv[1]) as conn:\n"
+                 "    conn.execute('INSERT INTO size_charts (product_id, size_label) VALUES (?, ?)',"
+                 " ('CACHE-TEST', 'XL'))", str(settings.db_path)],
+                check=True,
+            )
+            third = get_cached_retriever(now_str=now)
+            self.assertIsNot(third, second)
+            self.assertTrue(any(chunk["doc_id"] == "size_CACHE-TEST" and "XL" in chunk["content"]
+                                for chunk in third.chunks))
+
+            rule = {"doc_id": "cache-rule", "title": "索引测试规则", "content": "新规则甲"}
+            self.assertEqual(client.post("/api/kb", json=rule).status_code, 200)
+            fourth = get_cached_retriever(now_str=now)
+            self.assertTrue(any(chunk["doc_id"] == "cache-rule" for chunk in fourth.chunks))
+            self.assertEqual(client.delete("/api/kb/cache-rule").status_code, 200)
+            fifth = get_cached_retriever(now_str=now)
+            self.assertFalse(any(chunk["doc_id"] == "cache-rule" for chunk in fifth.chunks))
+
+    def test_index_expires_at_promotion_boundaries_without_writes(self) -> None:
+        db.upsert_promotion({
+            "promo_id": "TIMED", "title": "定时优惠", "description": "专属优惠测试",
+            "start_time": "2031-06-01 10:00:00", "end_time": "2031-06-01 11:00:00",
+        })
+        before = get_cached_retriever(now_str="2031-06-01 09:59:59")
+        start = get_cached_retriever(now_str="2031-06-01 10:00:00")
+        end = get_cached_retriever(now_str="2031-06-01 11:00:00")
+        expired = get_cached_retriever(now_str="2031-06-01 11:00:01")
+        self.assertIsNot(before, start)
+        self.assertIs(start, end)
+        self.assertIsNot(end, expired)
+        for index, active in ((before, False), (start, True), (expired, False)):
+            self.assertEqual(any(chunk["doc_id"] == "promo_TIMED" for chunk in index.chunks), active)
+
+    def test_fixed_questions_skip_model_and_preserve_custom_reply_priority(self) -> None:
+        with TestClient(app) as client, patch("app.agent._call_llm", return_value="亲，请查看商品详情。") as model:
+            for question in ("你好！", "谢谢啦～", "怎么申请退货？", "在哪里看物流？", "运费险在哪里看？"):
+                response = client.post("/api/assist", json={"buyer_message": question}).json()
+                self.assertEqual(response["mode"], "custom_reply", question)
+                self.assertFalse(response["handoff_suggested"], question)
+            model.assert_not_called()
+
+            for question in ("你好，这款面料是什么", "现在有优惠吗", "这款可以退吗"):
+                response = client.post("/api/assist", json={"buyer_message": question}).json()
+                self.assertEqual(response["mode"], "llm", question)
+            self.assertEqual(model.call_count, 3)
+
+            response = client.post("/api/assist", json={"buyer_message": "你好，我要投诉"}).json()
+            self.assertTrue(response["handoff_suggested"])
+            self.assertEqual(model.call_count, 3)
+
+            rule = {"category": "custom_reply", "title": "看物流", "content": "亲，请从店铺订单进入物流详情。"}
+            self.assertEqual(client.post("/api/kb", json=rule).status_code, 200)
+            response = client.post("/api/assist", json={"buyer_message": "在哪里看物流？"}).json()
+            self.assertEqual(response["reply"], rule["content"])
+            self.assertEqual(model.call_count, 3)
 
 
 if __name__ == "__main__":

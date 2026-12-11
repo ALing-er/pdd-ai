@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import math
 import re
+import sqlite3
 from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime
+from threading import Lock
 from typing import Any
 
 from . import db
+from .kb_loader import STANDARD_REPLY_SOURCE
 from .tools import normalize_ecommerce_query
 
 
@@ -24,17 +29,21 @@ def _tokenize(text: str) -> list[str]:
     return tokens
 
 
-def build_corpus_chunks(now_str: str | None = None) -> list[dict[str, Any]]:
+def build_corpus_chunks(
+    now_str: str | None = None, *, connection: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
     """Build unified retrievable knowledge chunks from SQLite tables."""
     chunks: list[dict[str, Any]] = []
+    now = now_str or datetime.now().isoformat(sep=" ", timespec="seconds")
 
-    for prod in db.list_products():
+    for prod in db.list_products(connection=connection):
         pid = prod["product_id"]
         parts = [f"商品名称：{prod['name']}", f"类目：{prod.get('category', '女装')}"]
         if prod.get("price") is not None:
             parts.append(f"日常价：{prod['price']}元")
-        if prod.get("promo_price") is not None:
-            parts.append(f"当前活动价：{prod['promo_price']}元")
+        promo_price = db.active_product_promo_price(prod, now)
+        if promo_price is not None:
+            parts.append(f"当前活动价：{promo_price}元")
         for label, key in (
             ("面料成分", "material"),
             ("版型", "fit_type"),
@@ -48,10 +57,9 @@ def build_corpus_chunks(now_str: str | None = None) -> list[dict[str, Any]]:
                 parts.append(f"{label}：{prod[key]}")
         if prod.get("skus"):
             parts.append(f"可选规格SKU：{'、'.join(prod['skus'])}")
-        parts.append(
-            f"售后保障：{'支持' if prod.get('support_7d_return') else '不支持'}七天无理由退换，"
-            f"{'已赠送' if prod.get('has_freight_insurance') else '未赠送'}运费险"
-        )
+        return_policy = {True: "支持", False: "不支持", None: "待核实"}[prod["support_7d_return"]]
+        insurance = {True: "已赠送", False: "未赠送", None: "待核实"}[prod["has_freight_insurance"]]
+        parts.append(f"七天无理由退换：{return_policy}；运费险：{insurance}")
         chunks.append(
             {
                 "doc_id": f"prod_{pid}",
@@ -59,10 +67,11 @@ def build_corpus_chunks(now_str: str | None = None) -> list[dict[str, Any]]:
                 "category": "product_spec",
                 "title": f"{prod['name']}（基础参数）",
                 "content": "；".join(parts),
+                "valid_until": prod["promo_price_end_time"] if promo_price is not None else None,
             }
         )
 
-        charts = db.get_size_charts(pid)
+        charts = db.get_size_charts(pid, connection=connection)
         if charts:
             chart_lines = []
             for row in charts:
@@ -88,7 +97,7 @@ def build_corpus_chunks(now_str: str | None = None) -> list[dict[str, Any]]:
                 }
             )
 
-    for promo in db.list_promotions(active_only=True, now_str=now_str):
+    for promo in db.list_promotions(active_only=True, now_str=now, connection=connection):
         stack_note = "可与其他活动叠加" if promo.get("stackable") else "不可与其他优惠叠加"
         time_note = ""
         if promo.get("start_time") or promo.get("end_time"):
@@ -105,10 +114,13 @@ def build_corpus_chunks(now_str: str | None = None) -> list[dict[str, Any]]:
                 "category": "promotion",
                 "title": promo["title"],
                 "content": f"{promo['description']}；{stack_note}{time_note}",
+                "valid_until": promo.get("end_time"),
             }
         )
 
-    for doc in db.list_kb_docs(active_only=True):
+    for doc in db.list_kb_docs(active_only=True, connection=connection):
+        if doc.get("source_type") == STANDARD_REPLY_SOURCE:
+            continue
         chunks.append(
             {
                 "doc_id": doc["doc_id"],
@@ -259,8 +271,47 @@ class HybridRetriever:
                     "content": chunk["content"],
                     "score": round(float(score), 4),
                     "confidence_signal": round(float(raw_signal), 4),
+                    "valid_until": chunk.get("valid_until"),
                 }
             )
 
         results.sort(key=lambda x: x["score"], reverse=True)
         return [r for r in results[:top_k] if r["score"] > 0]
+
+
+@dataclass(frozen=True)
+class _IndexSnapshot:
+    revision: bytes
+    built_at: str
+    next_start: str | None
+    next_end: str | None
+    retriever: HybridRetriever
+
+    def is_current(self, revision: bytes, now: str) -> bool:
+        return (
+            self.revision == revision
+            and self.built_at <= now
+            and (self.next_start is None or now < self.next_start)
+            # Promotion end timestamps are inclusive in list_promotions().
+            and (self.next_end is None or now <= self.next_end)
+        )
+
+
+_index_lock = Lock()
+_index_snapshot: _IndexSnapshot | None = None
+
+
+def get_cached_retriever(*, now_str: str | None = None) -> HybridRetriever:
+    """Reuse a process-local index while the shared catalog and promotion window remain valid."""
+    global _index_snapshot
+    with _index_lock, db.read_knowledge_snapshot() as (connection, revision):
+        now = now_str or datetime.now().isoformat(sep=" ", timespec="seconds")
+        current = _index_snapshot
+        if current is not None and current.is_current(revision, now):
+            return current.retriever
+
+        next_start, next_end = db.promotion_boundaries(now, connection)
+        chunks = build_corpus_chunks(now, connection=connection)
+        retriever = HybridRetriever(chunks)
+        _index_snapshot = _IndexSnapshot(revision, now, next_start, next_end, retriever)
+        return retriever

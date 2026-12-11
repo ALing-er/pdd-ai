@@ -21,23 +21,29 @@ import signal
 import sys
 import time
 from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import asdict, dataclass
 from datetime import datetime
+from threading import Event
 from typing import Any
 
 from playwright.sync_api import Error as PlaywrightError
 
 from .. import db
 from ..agent import assist_reply
+from ..kb_loader import initialize_kb
 from ..product_matcher import AMBIGUOUS_PRODUCT_IDS, products_mentioned_by_id
 from . import browser, probe, sender, store, watcher
 from .policy import (
     AutoSendPolicy,
+    Decision,
     is_manual_handoff_request,
     is_text_message,
     prepend_ai_intro,
     sanitize_reply,
 )
 from .settings import PddSettings, load_pdd_settings
+from .send_page import SendPage
 
 logger = logging.getLogger("pdd.bridge")
 
@@ -66,6 +72,30 @@ def _norm(text: str) -> str:
     return " ".join((text or "").split())
 
 
+@dataclass(frozen=True)
+class _ReplyTurn:
+    conv_key: str
+    conv_title: str
+    event_id: int
+    first_event_id: int
+    text: str
+    product_id: str | None
+    history_after: int
+    handoff_revision: int
+    review_only: bool = False
+
+
+@dataclass(frozen=True)
+class _SendingReply:
+    outbox_id: int
+    turn: _ReplyTurn
+    text: str
+    gen_latency_ms: int
+    mark_intro: bool
+    page: SendPage
+    result: Future[dict[str, Any]]
+
+
 class Bridge:
     def __init__(
         self,
@@ -87,7 +117,7 @@ class Bridge:
 
         self.seq = 0
         self.current_conv: dict[str, Any] = {}
-        self.sent_texts: deque[str] = deque(maxlen=80)
+        self.sent_texts: deque[tuple[str, str]] = deque(maxlen=80)
         self.running = True
         self.started_at = _now_iso()
         self.last_error: str | None = None
@@ -95,17 +125,35 @@ class Bridge:
         self._last_switch_at = 0.0
         self._conv_switched_at: dict[str, float] = {}
         self._pending_burst: dict[str, dict[str, Any]] = {}
+        self._queued_turns: dict[str, deque[_ReplyTurn]] = {}
+        self._generating: dict[str, tuple[_ReplyTurn, Future[dict[str, Any]]]] = {}
+        self._generation_pool: ThreadPoolExecutor | None = None
+        self._send_pages: list[SendPage] = []
+        self._sending: dict[str, _SendingReply] = {}
+        self._parallel_stopped = Event()
         self._last_offline_warn = 0.0
         self._last_reload_at = 0.0
 
     # ------------------------------------------------------------------ run
     def run(self) -> None:
+        with store.bridge_lock():
+            self._run()
+
+    def _run(self) -> None:
+        if not self.watch_only:
+            initialize_kb()
         store.init_schema()
-        requeued = store.requeue_stale_commands(120)
-        if requeued:
-            logger.warning("重新排队 %s 条上次未执行完的审批命令", requeued)
+        if not self.watch_only:
+            uncertain = store.recover_interrupted_sends()
+            if uncertain:
+                logger.warning("%s 条中断发送已转人工核对", uncertain)
+            requeued = store.requeue_stale_commands(0)
+            if requeued:
+                logger.warning("重新排队 %s 条上次未执行完的审批命令", requeued)
         self._connect()
         self._baseline()
+        if not self.watch_only:
+            self._restore_reply_work()
         self._heartbeat(status="running")
         logger.info(
             "桥接已启动：auto_send=%s dry_run=%s poll=%sms conv=%s",
@@ -125,6 +173,8 @@ class Bridge:
                     self.last_error = f"{type(exc).__name__}:{exc}"
                     logger.error("链路异常（第 %s 次）：%s", failures, exc)
                     self._heartbeat(status="disconnected")
+                    if self._send_pages:
+                        self._stop_parallel_sends()
                     if failures >= 30:
                         raise
                     time.sleep(min(self.cfg.reconnect_backoff_sec * failures, 60))
@@ -136,9 +186,12 @@ class Bridge:
         except KeyboardInterrupt:
             logger.info("收到中断，准备退出")
         finally:
-            self._heartbeat(status="stopped")
-            if self.attached:
-                self.attached.close()
+            try:
+                self._stop_generation()
+            finally:
+                self._heartbeat(status="stopped")
+                if self.attached:
+                    self.attached.close()
 
     def _reconnect(self) -> None:
         logger.info("尝试重新连接浏览器与聊天页 ...")
@@ -254,12 +307,28 @@ class Bridge:
                 logger.exception("处理消息失败：%s", exc)
 
         self._flush_ready_bursts(force=self.once)
-        self._handle_commands()
+        self._collect_sends()
+        if not self.watch_only:
+            self._handle_commands()
+        self._collect_replies()
+        self._start_generation()
+        if self.once:
+            while self._generating or self._sending:
+                jobs = [job for _, job in self._generating.values() if not job.done()]
+                jobs.extend(item.result for item in self._sending.values())
+                if jobs:
+                    wait(jobs, return_when=FIRST_COMPLETED)
+                self._collect_sends()
+                self._collect_replies()
+                self._start_generation()
         self._maybe_switch_pending()
         self._heartbeat(status="running")
 
     def _handle_offline(self, reason: str) -> None:
         """检测到异地顶号或断网弹窗：告警并按情况自动刷新恢复。"""
+        if self._send_pages:
+            self._parallel_stopped.set()
+            self._collect_sends()
         now_ts = time.time()
         if reason == "kicked":
             self.last_error = "kicked_offline:账户在别处登录，请关闭其他聊天页并在本窗口刷新登录"
@@ -329,7 +398,7 @@ class Bridge:
             if ev.get("autoReply"):
                 logger.info("忽略拼多多官方自动回复（不触发人工接管）：%s", text[:50])
                 return
-            if created and not self._is_our_text(text):
+            if created and not self._is_our_text(conv_key, text):
                 store.set_human_takeover(conv_key, self.cfg.human_takeover_min)
                 store.set_handoff(conv_key, "人工客服已介入", conv_title)
                 logger.info(
@@ -365,6 +434,10 @@ class Bridge:
             conv_title=conv_title,
             direction="in",
             text=text,
+            work=None if self.watch_only else {
+                "card": ev.get("card") if isinstance(ev.get("card"), dict) else None,
+                "review_only": self.dry_run or not self.cfg.auto_send,
+            },
         )
         if not created:
             return
@@ -374,6 +447,33 @@ class Bridge:
         if self.watch_only:
             return
 
+        self._handle_inbound_work(
+            event_id, conv_key, conv_title, text,
+            ev.get("card") if isinstance(ev.get("card"), dict) else None,
+            review_only=self.dry_run or not self.cfg.auto_send,
+        )
+
+    def _restore_reply_work(self) -> None:
+        for row in store.list_reply_work():
+            payload = row["payload"]
+            key = row["conv_key"]
+            state = store.get_conv_state(key)
+            if state.get("handoff_active"):
+                self._queue_needs_human(row["id"], key, row["conv_title"], payload.get("text", row["text"]),
+                                        "恢复时该会话处于人工接待，请核对未完成的消息")
+            elif int(state.get("handoff_revision") or 0) != payload["handoff_revision"]:
+                store.finish_reply_work((row["id"],))
+            elif row["grouped"]:
+                self._queued_turns.setdefault(key, deque()).append(_ReplyTurn(**payload))
+            else:
+                self._handle_inbound_work(row["id"], key, row["conv_title"], row["text"], payload.get("card"),
+                                          review_only=payload["review_only"])
+        self._flush_ready_bursts(force=True)
+
+    def _handle_inbound_work(
+        self, event_id: int, conv_key: str, conv_title: str, text: str, card: dict[str, Any] | None,
+        *, review_only: bool,
+    ) -> None:
         if not is_text_message(text):
             store.set_handoff(conv_key, "买家发送图片/非文本消息", conv_title)
             self._queue_needs_human(
@@ -383,27 +483,34 @@ class Bridge:
 
         # 买家明确要求「转人工」：不等防抖，立刻进入人工接待并通知 Copilot 提醒
         if is_manual_handoff_request(text):
-            self._pending_burst.pop(conv_key, None)
-            self._enter_manual_handoff(event_id, conv_key, conv_title, text, "买家主动请求转人工")
+            abandoned = self._pending_burst.pop(conv_key, None)
+            if abandoned:
+                store.finish_reply_work(tuple(item["event_id"] for item in abandoned["items"]))
+            self._enter_manual_handoff(event_id, conv_key, conv_title, text, "买家主动请求转人工",
+                                       allow_ack=not review_only)
             return
 
         # 已处于人工接待锁定时，只记录消息与绑定商品，不打扰人工聊单，等待人工点「AI托管」恢复
         conv_state = store.get_conv_state(conv_key)
         if conv_state.get("handoff_active"):
-            card = ev.get("card") if isinstance(ev.get("card"), dict) else None
             if card:
                 self._bind_product_from_text(conv_key, text, conv_title, card=card)
             logger.info("会话 [%s] 人工接待中，已静默记录消息（完成后请点「AI托管」恢复）", conv_title or conv_key)
+            store.finish_reply_work((event_id,))
             return
 
-        card = ev.get("card") if isinstance(ev.get("card"), dict) else None
         if self.cfg.debounce_sec > 0 and not self.once:
+            revision = int(conv_state.get("handoff_revision") or 0)
             buf = self._pending_burst.get(conv_key)
-            if not buf:
-                buf = {"conv_title": conv_title, "items": [], "updated_at": time.time()}
+            if not buf or buf["handoff_revision"] != revision:
+                if buf:
+                    store.finish_reply_work(tuple(item["event_id"] for item in buf["items"]))
+                buf = {"conv_title": conv_title, "items": [], "updated_at": time.time(),
+                       "handoff_revision": revision, "review_only": review_only}
                 self._pending_burst[conv_key] = buf
             buf["conv_title"] = conv_title or buf["conv_title"]
             buf["items"].append({"event_id": event_id, "text": text, "card": card})
+            buf["review_only"] = buf["review_only"] or review_only
             buf["updated_at"] = time.time()
             return
 
@@ -414,6 +521,7 @@ class Bridge:
             first_event_id=event_id,
             text=text,
             card=card,
+            review_only=review_only,
         )
 
     def _flush_ready_bursts(self, *, force: bool = False) -> None:
@@ -456,6 +564,9 @@ class Bridge:
                     first_event_id=first_event_id,
                     text=combined_text,
                     card=latest_card,
+                    handoff_revision=buf["handoff_revision"],
+                    event_ids=tuple(int(item["event_id"]) for item in items),
+                    review_only=buf["review_only"],
                 )
             except Exception as exc:  # noqa: BLE001
                 self.last_error = str(exc)
@@ -470,38 +581,101 @@ class Bridge:
         first_event_id: int,
         text: str,
         card: dict[str, Any] | None,
+        handoff_revision: int | None = None,
+        event_ids: tuple[int, ...] | None = None,
+        review_only: bool = False,
     ) -> None:
+        event_ids = event_ids or (event_id,)
+        state = store.get_conv_state(conv_key)
+        current_revision = int(state.get("handoff_revision") or 0)
+        if state.get("handoff_active") or handoff_revision not in (None, current_revision):
+            store.finish_reply_work(event_ids)
+            return
         product_id, ambiguous = self._resolve_product(conv_key, text, conv_title, card=card)
         if ambiguous:
             store.set_handoff(conv_key, AMBIGUOUS_PRODUCT_IDS, conv_title)
             self._queue_needs_human(event_id, conv_key, conv_title, text, AMBIGUOUS_PRODUCT_IDS)
+            store.finish_reply_work(event_ids[:-1])
             return
-        conv_state = store.get_conv_state(conv_key)
-        history_after = int(conv_state.get("history_after_event_id") or 0)
-        history = [
-            {
-                "role": "buyer" if row["direction"] == "in" else "agent",
-                "content": row["text"],
-            }
-            for row in store.recent_messages(
-                conv_key, limit=8, before_id=first_event_id, after_id=history_after
-            )
-            if row["direction"] in {"in", "out"}
-        ]
+        state = store.get_conv_state(conv_key)
+        turn = _ReplyTurn(conv_key, conv_title, event_id, first_event_id, text, product_id,
+                          int(state.get("history_after_event_id") or 0), current_revision, review_only)
+        store.save_reply_turn(event_ids, asdict(turn))
+        self._queued_turns.setdefault(conv_key, deque()).append(turn)
 
-        try:
-            result = assist_reply(
-                buyer_message=text,
-                product_id=product_id,
-                history=history,
-                persist=True,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("生成回复失败：%s", exc)
-            self._queue_needs_human(event_id, conv_key, conv_title, text, f"生成回复失败：{exc}")
-            return
+    def _turn_is_current(self, turn: _ReplyTurn) -> bool:
+        state = store.get_conv_state(turn.conv_key)
+        return not state.get("handoff_active") and int(state.get("handoff_revision") or 0) == turn.handoff_revision
+
+    def _start_generation(self) -> None:
+        for conv_key in tuple(self._queued_turns):
+            if len(self._generating) >= self.cfg.reply_workers:
+                break
+            if conv_key in self._generating or conv_key in self._sending:
+                continue
+            turns = self._queued_turns.pop(conv_key)
+            while turns:
+                turn = turns.popleft()
+                if self._turn_is_current(turn):
+                    break
+                store.finish_reply_work((turn.event_id,))
+            else:
+                continue
+            if turns:
+                self._queued_turns[conv_key] = turns
+            try:
+                history = store.turn_history(conv_key, turn.first_event_id, turn.history_after)
+                if self._generation_pool is None:
+                    self._generation_pool = ThreadPoolExecutor(
+                        max_workers=self.cfg.reply_workers, thread_name_prefix="pdd-reply",
+                    )
+                job = self._generation_pool.submit(
+                    assist_reply, buyer_message=turn.text, product_id=turn.product_id, history=history, persist=True,
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("无法开始生成回复 [%s]", conv_key)
+                self._queue_needs_human(turn.event_id, conv_key, turn.conv_title, turn.text, "无法开始生成回复")
+                continue
+            self._generating[conv_key] = (turn, job)
+
+    def _collect_replies(self, *, allow_send: bool = True) -> None:
+        for conv_key, (turn, job) in tuple(self._generating.items()):
+            if not job.done():
+                continue
+            if allow_send and (len(self._sending) >= self.cfg.send_workers
+                               or (self._sending and self._parallel_stopped.is_set())):
+                break
+            del self._generating[conv_key]
+            if not self._turn_is_current(turn):
+                logger.info("会话 [%s] 已由人工接待，忽略接管前等待生成的回复", turn.conv_title or conv_key)
+                store.finish_reply_work((turn.event_id,))
+                continue
+            try:
+                result = job.result()
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("生成回复失败：%s", exc)
+                self._queue_needs_human(turn.event_id, conv_key, turn.conv_title, turn.text, "生成回复失败，请人工查看")
+                continue
+            try:
+                self._complete_reply(turn, result, allow_send=allow_send)
+            except Exception:  # noqa: BLE001
+                logger.exception("处理生成结果失败 [%s]", conv_key)
+                self._queue_needs_human(turn.event_id, conv_key, turn.conv_title, turn.text, "处理生成结果失败")
+
+    def _stop_generation(self) -> None:
+        self._stop_parallel_sends()
+        if self._generation_pool is not None:
+            self._generation_pool.shutdown(wait=True)
+            self._generation_pool = None
+        self._collect_replies(allow_send=False)
+        self._flush_ready_bursts(force=True)
+        self._queued_turns.clear()
+
+    def _complete_reply(self, turn: _ReplyTurn, result: dict[str, Any], *, allow_send: bool) -> None:
+        conv_key, conv_title, event_id, text = turn.conv_key, turn.conv_title, turn.event_id, turn.text
 
         reply = sanitize_reply(str(result.get("reply") or ""), self.cfg.max_reply_chars)
+        quote_deadline = db.quote_deadline(result.get("citations") or []) if result.get("mode") != "custom_reply" else None
         store.mark_event_session(event_id, result.get("session_id"))
         if not reply:
             self._queue_needs_human(event_id, conv_key, conv_title, text, "生成为空回复")
@@ -515,11 +689,19 @@ class Bridge:
                 conv_title,
             )
 
-        decision = self.auto.check({**result, "reply": reply}, conv_key=conv_key)
+        decision = self.auto.check({**result, "reply": reply}, conv_key=conv_key, in_flight=len(self._sending))
+        if not allow_send or self.dry_run:
+            decision = Decision("pending", "桥接已停止" if not allow_send else "dry-run")
+        elif turn.review_only and decision.action == "send":
+            decision = Decision("pending", "收到消息时使用人工确认模式")
+        elif decision.action == "send" and db.quote_expired(quote_deadline):
+            decision = Decision("pending", "草稿引用的活动已到期，请重新核对价格")
+        elif decision.action == "send" and store.has_earlier_pending_reply(conv_key, event_id):
+            decision = Decision("pending", "同会话有更早的回复待处理")
         needs_intro = (
             decision.action == "send"
             and self.cfg.ai_intro_enabled
-            and not conv_state.get("ai_intro_sent")
+            and not store.get_conv_state(conv_key).get("ai_intro_sent")
         )
         if needs_intro:
             reply = prepend_ai_intro(reply, self.cfg.ai_intro_text, self.cfg.max_reply_chars)
@@ -543,7 +725,7 @@ class Bridge:
         if outbox_id is None:
             return
 
-        if decision.action != "send" or self.dry_run:
+        if decision.action != "send":
             self.counters["pending"] += 1
             logger.info(
                 "进入待确认（%s）：%s -> %s",
@@ -560,6 +742,8 @@ class Bridge:
             conv_title,
             result.get("latency_ms") or 0,
             mark_intro=needs_intro,
+            turn=turn,
+            quote_deadline=quote_deadline,
         )
 
     def _enter_manual_handoff(
@@ -569,6 +753,8 @@ class Bridge:
         conv_title: str,
         buyer_message: str,
         reason: str,
+        *,
+        allow_ack: bool = True,
     ) -> None:
         """买家请求转人工：锁定人工接待、通知 Copilot 提醒，并向买家发一次礼貌过渡提示。"""
         prev_state = store.get_conv_state(conv_key)
@@ -581,16 +767,18 @@ class Bridge:
         ack = sanitize_reply(self.cfg.handoff_ack_text, self.cfg.max_reply_chars)
         if (
             not already_handoff
+            and allow_ack
             and ack
             and self.cfg.auto_send
             and not self.dry_run
+            and conv_key not in self._sending
             and self.sender is not None
         ):
             if self._ensure_on_conv(conv_key, conv_title):
-                res = self.sender.send(ack)
+                res = self.sender.send(ack, conv_key=conv_key)
                 if res.get("ok"):
                     store.mark_conv_sent(conv_key, conv_title)
-                    self.sent_texts.append(_norm(ack))
+                    self.sent_texts.append((conv_key, _norm(ack)))
                     logger.info("已发送转人工过渡提示 [%s]：%s", conv_title or conv_key, ack[:60])
 
     def _queue_needs_human(
@@ -623,32 +811,10 @@ class Bridge:
     # -------------------------------------------------------------- sending
     def _ensure_on_conv(self, conv_key: str, conv_title: str = "", timeout: float = 3.0) -> bool:
         """确保页面当前停在目标买家会话；若不在则尝试在左侧列表自动点击切换。"""
-        if not conv_key:
-            return True
-        live = watcher.conv(self.page) or self.current_conv or {}
-        if live.get("key") == conv_key:
-            return True
-        item = watcher.find_conv_item(self.page, conv_key, conv_title)
-        if not item:
+        if self.sender is None or not self.sender.select_conversation(conv_key, conv_title, timeout):
             return False
-        if not item.get("active"):
-            x, y = int(item.get("x") or 0), int(item.get("y") or 0)
-            if x <= 0 or y <= 0:
-                return False
-            logger.info("自动切换至目标会话发送：%s (%s)", conv_title or conv_key, conv_key)
-            self.page.mouse.click(x, y)
-        deadline = time.time() + max(timeout, 0.5)
-        while time.time() < deadline:
-            try:
-                self.page.evaluate("() => window.__ALING_PDD__ && window.__ALING_PDD__.scan()")
-            except Exception:
-                pass
-            cur = watcher.conv(self.page) or {}
-            if cur.get("key") == conv_key:
-                self.current_conv = cur
-                return True
-            self.page.wait_for_timeout(200)
-        return False
+        self.current_conv = {"key": conv_key, "title": conv_title}
+        return True
 
     def _send_outbox(
         self,
@@ -659,18 +825,77 @@ class Bridge:
         gen_latency_ms: int,
         *,
         mark_intro: bool = False,
+        turn: _ReplyTurn,
+        quote_deadline: str | None = None,
     ) -> None:
-        assert self.sender is not None
-        if not self._ensure_on_conv(conv_key, conv_title):
-            store.update_outbox(
-                outbox_id,
-                status="pending",
-                reason="发送前会话已切换且未能自动切回，请人工确认",
-            )
-            self.counters["pending"] += 1
-            logger.warning("会话已切换且未能自动切回 %s，已转待确认 #%s", conv_key, outbox_id)
+        def can_send() -> bool:
+            return self._turn_is_current(turn) and not db.quote_expired(quote_deadline)
+
+        if self.cfg.send_workers > 1 and not self._parallel_stopped.is_set():
+            try:
+                if not self._send_pages:
+                    source = browser.page_target_id(self.page)
+                    self._send_pages = [SendPage(self.cfg, source) for _ in range(self.cfg.send_workers)]
+                busy = {item.page for item in self._sending.values()}
+                page = next(page for page in self._send_pages if page not in busy)
+                future = page.submit(
+                    conv_key, conv_title, reply,
+                    lambda: not self._parallel_stopped.is_set() and can_send(),
+                )
+                self._sending[conv_key] = _SendingReply(outbox_id, turn, reply, gen_latency_ms, mark_intro, page, future)
+            except Exception:  # noqa: BLE001
+                logger.exception("无法启动并行发送 [%s]", conv_key)
+                self._parallel_stopped.set()
+                self._settle_send(outbox_id, turn, reply, gen_latency_ms, mark_intro,
+                                  {"ok": False, "error": "send_page_unavailable"})
             return
-        res = self.sender.send(reply)
+
+        assert self.sender is not None
+        try:
+            ready = self._ensure_on_conv(conv_key, conv_title)
+        except PlaywrightError:
+            logger.warning("切换至目标会话失败 [%s]", conv_key)
+            ready = False
+        if not ready:
+            res = {"ok": False, "error": "conversation_changed"}
+        elif not can_send():
+            res = {"ok": False, "error": "send_cancelled"}
+        else:
+            res = self.sender.send(reply, conv_key=conv_key, before_dispatch=can_send)
+        self._settle_send(outbox_id, turn, reply, gen_latency_ms, mark_intro, res, primary_page=True)
+
+    def _collect_sends(self) -> None:
+        for conv_key, item in tuple(self._sending.items()):
+            if not item.result.done():
+                continue
+            try:
+                result = item.result.result()
+            except Exception:  # noqa: BLE001
+                logger.exception("发送线程出错 [%s]", conv_key)
+                result = {"ok": False, "error": "send_unconfirmed"}
+            if result.get("error") == "send_page_unavailable":
+                self._parallel_stopped.set()
+            self._settle_send(item.outbox_id, item.turn, item.text, item.gen_latency_ms, item.mark_intro, result)
+            del self._sending[conv_key]
+        if self._parallel_stopped.is_set() and not self._sending:
+            for job in [page.close() for page in self._send_pages]:
+                try:
+                    job.result()
+                except Exception:  # noqa: BLE001
+                    logger.exception("关闭专用发送页失败")
+            self._send_pages.clear()
+
+    def _stop_parallel_sends(self) -> None:
+        self._parallel_stopped.set()
+        if self._sending:
+            wait([item.result for item in self._sending.values()])
+        self._collect_sends()
+
+    def _settle_send(
+        self, outbox_id: int, turn: _ReplyTurn, reply: str, gen_latency_ms: int,
+        mark_intro: bool, res: dict[str, Any], *, primary_page: bool = False,
+    ) -> None:
+        conv_key, conv_title = turn.conv_key, turn.conv_title
         total_latency = int(gen_latency_ms) + int(res.get("elapsed_ms") or 0)
         if res.get("ok"):
             store.update_outbox(
@@ -684,23 +909,38 @@ class Bridge:
             if mark_intro:
                 store.mark_ai_intro_sent(conv_key, conv_title)
             self.auto.record_send()
-            self.sent_texts.append(_norm(reply))
+            self.sent_texts.append((conv_key, _norm(reply)))
             self.counters["sent"] += 1
             logger.info("已发送（%sms）：%s", total_latency, reply[:80])
+        elif res.get("error") == "send_cancelled" and not self._turn_is_current(turn):
+            store.update_outbox(outbox_id, status="skipped", reason="发送前会话已转人工")
+        elif res.get("error") in {"conversation_changed", "composer_busy", "send_page_unavailable", "send_cancelled",
+                                  "composer_not_found", "insert_failed"}:
+            reason = "并行发送页不可用，请人工确认" if res.get("error") == "send_page_unavailable" else "发送条件已变化，请人工确认"
+            store.update_outbox(outbox_id, status="pending", reason=reason)
+            self.counters["pending"] += 1
         else:
-            store.update_outbox(
-                outbox_id,
-                status="failed",
-                latency_ms=total_latency,
-                error=str(res.get("error") or "unknown"),
-            )
+            error = str(res.get("error") or "unknown")
+            if error == "send_unconfirmed" or error.startswith("exception:"):
+                # A click without delivery evidence must not be retried or overtaken.
+                store.mark_send_uncertain(outbox_id, "发送结果未确认，请在拼多多核对", total_latency)
+                self.sent_texts.append((conv_key, _norm(reply)))
+                self.auto.record_send()
+            else:
+                store.update_outbox(outbox_id, status="failed", latency_ms=total_latency, error=error)
             self.counters["failed"] += 1
-            self._save_failure_shot()
+            if primary_page:
+                self._save_failure_shot()
             logger.warning("发送失败：%s（%s）", res.get("error"), reply[:80])
 
-    def _is_our_text(self, text: str) -> bool:
+    def _is_our_text(self, conv_key: str, text: str) -> bool:
         target = _norm(text)
-        for sent in self.sent_texts:
+        sending = self._sending.get(conv_key)
+        if sending is not None and _norm(sending.text) == target:
+            return True
+        for key, sent in self.sent_texts:
+            if key != conv_key:
+                continue
             if sent == target:
                 return True
             if len(sent) > 10 and (target.startswith(sent[:10]) or sent.startswith(target[:10])):
@@ -721,9 +961,6 @@ class Bridge:
     def _maybe_switch_pending(self) -> None:
         """左侧「待回复」列表有未打开会话时自动点开，避免多买家漏回或停在空白页。"""
         if not self.cfg.auto_switch or self.watch_only:
-            return
-        # 有买家连发消息正在聚合等待回复时不切走
-        if self._pending_burst:
             return
         now_ts = time.time()
         if now_ts - self._last_switch_at < 3.0:
@@ -772,7 +1009,11 @@ class Bridge:
 
     # ------------------------------------------------------------- commands
     def _handle_commands(self) -> None:
-        for cmd in store.take_commands():
+        for _ in range(20):
+            commands = store.take_commands(limit=1)
+            if not commands:
+                return
+            cmd = commands[0]
             try:
                 result = self._run_command(cmd)
                 store.finish_command(cmd["id"], "done", result)
@@ -805,14 +1046,28 @@ class Bridge:
                 raise ValueError("该条没有可用回复（需人工撰写）")
             if self.dry_run:
                 raise ValueError("dry-run 模式不会真正发送")
+            if item["conv_key"] in self._sending:
+                raise ValueError("该买家已有回复正在发送")
+            if store.has_earlier_pending_reply(item["conv_key"], item["event_id"]):
+                raise ValueError("请先处理同一会话中更早的待确认回复")
+            deadline = db.session_quote_deadline(item["session_id"])
+            if db.quote_expired(deadline):
+                raise ValueError("草稿引用的活动已到期，请重新核对价格")
             if not self._ensure_on_conv(str(item["conv_key"]), str(item.get("conv_title") or "")):
                 raise ValueError("未在左侧会话列表找到该买家，请先在工作台手动切换到该买家会话后再点发送")
+            if not store.claim_manual_send(item_id):
+                raise ValueError("这条回复的状态已变化，请刷新后核对")
             assert self.sender is not None
-            res = self.sender.send(str(item["reply"]))
+            res = self.sender.send(str(item["reply"]), conv_key=item["conv_key"],
+                                   before_dispatch=lambda: not db.quote_expired(deadline))
             if not res.get("ok"):
-                store.update_outbox(item_id, status="failed", error=str(res.get("error")))
+                error = str(res.get("error") or "unknown")
+                if error in {"conversation_changed", "composer_busy", "composer_not_found", "insert_failed", "send_cancelled"}:
+                    store.update_outbox(item_id, status=item["status"])
+                    raise ValueError("会话已变化或输入框被占用，回复未发送")
+                store.mark_send_uncertain(item_id, "人工确认发送后未核实结果，请在拼多多核对")
                 self._save_failure_shot()
-                raise RuntimeError(f"发送失败：{res.get('error')}")
+                raise RuntimeError("发送结果待核对")
             store.update_outbox(
                 item_id,
                 status="sent",
@@ -821,7 +1076,7 @@ class Bridge:
                 error="",
             )
             store.mark_conv_sent(item["conv_key"], item.get("conv_title"))
-            self.sent_texts.append(_norm(str(item["reply"])))
+            self.sent_texts.append((item["conv_key"], _norm(str(item["reply"]))))
             logger.info("人工确认后已发送 #%s：%s", item_id, str(item["reply"])[:80])
             return {"ok": True, "outbox_id": item_id}
 
@@ -945,6 +1200,10 @@ class Bridge:
                 "current_conv": self.current_conv,
                 "seq": self.seq,
                 "counters": self.counters,
+                "generating": len(self._generating),
+                "sending": len(self._sending),
+                "parallel_send_active": self.cfg.send_workers > 1 and not self._parallel_stopped.is_set(),
+                "queued_turns": sum(map(len, self._queued_turns.values())),
                 "last_error": self.last_error,
             },
         )

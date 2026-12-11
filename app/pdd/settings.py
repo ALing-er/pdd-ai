@@ -103,6 +103,8 @@ class PddSettings:
         self.auto_launch_edge = _env_bool("PDD_AUTO_LAUNCH", True)
 
         self.poll_ms = max(_env_int("PDD_POLL_MS", 700), 200)
+        self.reply_workers = min(16, max(1, _env_int("PDD_REPLY_WORKERS", 4)))
+        self.send_workers = min(4, max(1, _env_int("PDD_SEND_WORKERS", 1)))
         self.reconnect_backoff_sec = _env_int("PDD_RECONNECT_BACKOFF", 10)
         self.login_wait_sec = _env_int("PDD_LOGIN_WAIT", 900)
 
@@ -181,6 +183,8 @@ class PddSettings:
             "product_id": self.product_id or None,
             "auto_switch": self.auto_switch,
             "debounce_sec": self.debounce_sec,
+            "reply_workers": self.reply_workers,
+            "send_workers": self.send_workers,
             "ai_intro_enabled": self.ai_intro_enabled,
             "selectors_path": str(self.selectors_path),
         }

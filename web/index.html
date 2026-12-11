@@ -228,7 +228,7 @@
             <span class="pill">xlsx · csv · json · md · txt</span>
           </div>
           <p class="hint">
-            上传后先预览「新增 / 更新 / 错误行」，确认后再写入数据库。商品以 product_id 为唯一键，已存在会更新。
+            商品文件上传后直接导入有效行，已有商品按 ID 更新。优惠活动和政策规则仍需确认。
           </p>
           <div class="upload-meta-grid">
             <label class="inline-label upload-meta-item">文档分类
@@ -248,11 +248,10 @@
             <span class="hint">商品表：Excel/CSV/JSON；优惠活动：Excel/CSV/JSON；平台规则：Markdown/TXT/JSON</span>
           </label>
           <div class="row-actions">
-            <button id="previewUploadBtn" class="btn primary">解析并预览</button>
             <button id="commitUploadBtn" class="btn pdd-primary hidden">确认导入</button>
             <button id="clearUploadBtn" class="btn small">清空</button>
           </div>
-          <div id="uploadMsg" class="sub-info"></div>
+          <div id="uploadMsg" class="sub-info" role="status"></div>
           <div id="uploadPreview" class="upload-preview hidden"></div>
         </div>
 
@@ -276,6 +275,8 @@
               <div class="form-group"><label for="pfCategory">类目</label><input id="pfCategory" type="text" placeholder="女装/牛仔裤" /></div>
               <div class="form-group"><label for="pfPrice">日常价</label><input id="pfPrice" type="text" placeholder="139" /></div>
               <div class="form-group"><label for="pfPromoPrice">活动价</label><input id="pfPromoPrice" type="text" placeholder="99" /></div>
+              <div class="form-group"><label for="pfPromoStart">活动价开始时间</label><input id="pfPromoStart" type="datetime-local" step="1" /></div>
+              <div class="form-group"><label for="pfPromoEnd">活动价结束时间（报价必填）</label><input id="pfPromoEnd" type="datetime-local" step="1" /></div>
               <div class="form-group"><label for="pfMaterial">面料成分</label><input id="pfMaterial" type="text" placeholder="棉78% 聚酯纤维20% 氨纶2%" /></div>
               <div class="form-group"><label for="pfFitType">版型</label><input id="pfFitType" type="text" placeholder="高腰直筒" /></div>
               <div class="form-group"><label for="pfElasticity">弹力</label><input id="pfElasticity" type="text" placeholder="微弹" /></div>
@@ -284,10 +285,8 @@
               <div class="form-group"><label for="pfShipFrom">发货地</label><input id="pfShipFrom" type="text" placeholder="广州" /></div>
               <div class="form-group"><label for="pfShipTime">发货时效</label><input id="pfShipTime" type="text" placeholder="48小时内发货" /></div>
               <div class="form-group"><label for="pfSkus">规格 SKU（逗号分隔）</label><input id="pfSkus" type="text" placeholder="黑色/S,黑色/M" /></div>
-              <div class="form-group checkbox-group">
-                <label><input id="pfReturn" type="checkbox" checked /> 七天无理由</label>
-                <label><input id="pfInsurance" type="checkbox" checked /> 含运费险</label>
-              </div>
+              <div class="form-group"><label for="pfReturn">七天无理由</label><select id="pfReturn"><option value="">待核实</option><option value="true">支持</option><option value="false">不支持</option></select></div>
+              <div class="form-group"><label for="pfInsurance">运费险</label><select id="pfInsurance"><option value="">待核实</option><option value="true">已赠送</option><option value="false">未赠送</option></select></div>
             </div>
             <div class="form-group">
               <label for="pfSizeCharts">尺码表 JSON（数组，可留空）</label>

@@ -29,7 +29,7 @@ def install(page: Page, cfg: PddSettings) -> None:
     page.evaluate("() => window.__ALING_PDD__.scan()")
 
 
-WATCHER_VERSION = 8
+WATCHER_VERSION = 9
 
 
 def installed(page: Page) -> bool:
@@ -78,6 +78,21 @@ def contains_outbound(page: Page, text: str) -> bool:
         )
     except Exception:
         return False
+
+
+def is_send_target(page: Page, conv_key: str) -> bool:
+    try:
+        return bool(page.evaluate("k => window.__ALING_PDD__.isSendTarget(k)", conv_key))
+    except Exception:
+        return False
+
+
+def outbound_matches(page: Page, text: str, conv_key: str) -> set[str] | None:
+    try:
+        ids = page.evaluate("([t, k]) => window.__ALING_PDD__.outboundMatches(t, k)", [text, conv_key])
+        return set(ids) if isinstance(ids, list) else None
+    except Exception:
+        return None
 
 
 def conv(page: Page) -> dict[str, Any] | None:

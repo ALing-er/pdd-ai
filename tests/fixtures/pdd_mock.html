@@ -61,14 +61,24 @@
 <script>
   const msgList = document.getElementById('msgList');
   const composer = document.querySelector('.editor');
-  window.__mock = { sent: [] };
+  window.__mock = { sent: [], sentByBuyer: [] };
+  const buyerMessages = {
+    'buyer-1001': [{ direction: 'left', text: '你好' }, { direction: 'right', text: '亲您好，欢迎光临小满衣橱！' }],
+    'buyer-1002': [{ direction: 'left', text: '在吗' }, { direction: 'right', text: '亲，在的。' }],
+  };
+  let activeBuyer = 'buyer-1001';
+  let nextMessageId = 1764500000000;
+  for (const messages of Object.values(buyerMessages)) {
+    for (const message of messages) message.id = nextMessageId++;
+  }
 
-  function appendMessage(direction, text) {
+  function appendMessage(message, id = message.id) {
     const row = document.createElement('div');
-    row.className = 'msg-item ' + direction;
+    row.id = 'mock_message_' + id;
+    row.className = 'msg-item ' + message.direction;
     const bubble = document.createElement('div');
     bubble.className = 'bubble';
-    bubble.textContent = text;
+    bubble.textContent = message.text;
     row.appendChild(bubble);
     msgList.appendChild(row);
     msgList.scrollTop = msgList.scrollHeight;
@@ -78,9 +88,17 @@
   function send() {
     const text = (composer.innerText || '').trim();
     if (!text) return;
+    const buyer = activeBuyer;
     window.__mock.sent.push(text);
-    appendMessage('right', text);
+    window.__mock.sentByBuyer.push({ buyer, text });
+    const message = { direction: 'right', text, id: Date.now() * 10 + (nextMessageId++ % 10) };
     composer.innerHTML = '';
+    const confirm = () => {
+      buyerMessages[buyer].push(message);
+      if (activeBuyer === buyer) appendMessage(message);
+    };
+    if (window.__mock.confirmSend) window.__mock.confirmSend({buyer, text}).then(confirm);
+    else confirm();
   }
 
   document.querySelector('.send-btn').addEventListener('click', send);
@@ -95,20 +113,25 @@
     item.addEventListener('click', () => {
       document.querySelectorAll('.conv-item').forEach((el) => el.classList.remove('active'));
       item.classList.add('active');
+      item.classList.remove('unread');
+      activeBuyer = item.dataset.uid;
       document.querySelector('.chat-header .name').textContent = item.querySelector('.conv-name').textContent;
+      msgList.replaceChildren();
+      for (const message of buyerMessages[activeBuyer]) appendMessage(message);
+      composer.innerHTML = '';
     });
   });
 
   // 测试钩子：模拟买家发来消息
-  window.addBuyerMessage = (text) => appendMessage('left', text);
-  // 测试钩子：模拟切换到买家B
-  window.switchToBuyerB = () => {
-    document.querySelectorAll('.conv-item').forEach((el) => el.classList.remove('active'));
-    document.querySelectorAll('.conv-item')[1].classList.add('active');
-    document.querySelector('.chat-header .name').textContent = '买家B';
-    msgList.innerHTML = '<div class="time-divider">2026年11月30日 16:40:00</div>';
-    appendMessage('left', '在吗');
+  window.addBuyerMessage = (text, buyer = activeBuyer) => {
+    const message = { direction: 'left', text, id: nextMessageId++ };
+    buyerMessages[buyer].push(message);
+    if (buyer === activeBuyer) appendMessage(message);
+    else document.querySelector(`[data-uid="${buyer}"]`).classList.add('unread');
   };
+  // 测试钩子：模拟切换到买家B
+  window.switchToBuyerB = () => document.querySelector('[data-uid="buyer-1002"]').click();
+  document.querySelector('[data-uid="buyer-1001"]').click();
 </script>
 </body>
 </html>

@@ -8,13 +8,17 @@
 
 from __future__ import annotations
 
+import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 from playwright.sync_api import Page
 
 from . import watcher
 from .settings import PddSettings
+
+logger = logging.getLogger(__name__)
 
 _FIND_COMPOSER = """
 () => {
@@ -129,13 +133,50 @@ class ReplySender:
         self.page.keyboard.press("Backspace")
         self.page.wait_for_timeout(80)
 
+    def select_conversation(self, key: str, title: str = "", timeout: float = 3.0) -> bool:
+        if not key.startswith("uid:"):
+            return False
+        if watcher.is_send_target(self.page, key):
+            return True
+        if self.composer_text().strip():
+            return False
+        item = watcher.find_conv_item(self.page, key, title)
+        if not item:
+            return False
+        if not item.get("active"):
+            x, y = int(item.get("x") or 0), int(item.get("y") or 0)
+            if x <= 0 or y <= 0:
+                return False
+            logger.info("切换至目标买家发送：%s (%s)", title or key, key)
+            self.page.mouse.click(x, y)
+        deadline = time.monotonic() + max(timeout, 0.5)
+        while time.monotonic() < deadline:
+            if watcher.is_send_target(self.page, key):
+                return True
+            self.page.wait_for_timeout(150)
+        return False
+
     # ---------------------------------------------------------------- send
-    def send(self, text: str) -> dict[str, Any]:
+    def send(
+        self, text: str, *, conv_key: str | None = None, before_dispatch: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
         """发送一条回复，返回 {ok, error, confirmed, composer_text, elapsed_ms}。"""
         started = time.perf_counter()
         text = _normalize_outgoing(text)
         if not text:
             return {"ok": False, "error": "empty_reply", "confirmed": False, "elapsed_ms": 0}
+
+        def rejected(error: str) -> dict[str, Any]:
+            return {"ok": False, "error": error, "confirmed": False,
+                    "elapsed_ms": int((time.perf_counter() - started) * 1000)}
+
+        old_matches = None
+        if conv_key is not None:
+            old_matches = watcher.outbound_matches(self.page, text, conv_key)
+            if old_matches is None:
+                return rejected("conversation_changed")
+            if self.composer_text().strip():
+                return rejected("composer_busy")
 
         box = self.find_composer()
         if not box:
@@ -147,10 +188,18 @@ class ReplySender:
             }
 
         try:
+            if before_dispatch is not None and not before_dispatch():
+                return rejected("send_cancelled")
             self.page.mouse.click(box["x"], box["y"])
-            self.page.keyboard.press("Control+A")
-            self.page.keyboard.press("Backspace")
-            self.page.wait_for_timeout(60)
+            if conv_key is not None:
+                if not watcher.is_send_target(self.page, conv_key):
+                    return rejected("conversation_changed")
+                if self.composer_text().strip():
+                    return rejected("composer_busy")
+            else:
+                self.page.keyboard.press("Control+A")
+                self.page.keyboard.press("Backspace")
+                self.page.wait_for_timeout(60)
             self.page.keyboard.insert_text(text)
             self.page.wait_for_timeout(120)
 
@@ -164,13 +213,24 @@ class ReplySender:
                 }
 
             send_btn = self.page.evaluate(_FIND_SEND)
-            if send_btn:
-                self.page.mouse.click(send_btn["x"], send_btn["y"])
-            else:
-                self.page.keyboard.press("Enter")
+            if before_dispatch is not None and not before_dispatch():
+                return rejected("send_cancelled")
+            if conv_key is not None and not self.page.evaluate(
+                "([k,t]) => window.__ALING_PDD__.armSend(k,t)", [conv_key, text],
+            ):
+                return rejected("conversation_changed")
+            try:
+                if send_btn:
+                    self.page.mouse.click(send_btn["x"], send_btn["y"])
+                else:
+                    self.page.keyboard.press("Enter")
+            finally:
+                blocked = conv_key is not None and self.page.evaluate("() => window.__ALING_PDD__.disarmSend()")
+            if blocked:
+                return rejected("conversation_changed")
 
-            confirmed = self._wait_confirm(text, timeout=self.cfg.send_confirm_timeout)
-            if not confirmed:
+            confirmed = self._wait_confirm(text, self.cfg.send_confirm_timeout, conv_key, old_matches)
+            if not confirmed and conv_key is None:
                 # 点击可能没命中（按钮被遮挡/未启用）：若输入框仍有内容，再用 Enter 兜底一次
                 remaining = self.composer_text().strip()
                 if remaining:
@@ -204,11 +264,20 @@ class ReplySender:
                 "elapsed_ms": int((time.perf_counter() - started) * 1000),
             }
 
-    def _wait_confirm(self, text: str, timeout: float) -> bool:
+    def _wait_confirm(
+        self, text: str, timeout: float, conv_key: str | None = None, old_matches: set[str] | None = None,
+    ) -> bool:
         deadline = time.time() + max(timeout, 1.0)
         while time.time() < deadline:
-            if watcher.contains_outbound(self.page, text):
-                return True
+            if conv_key is None:
+                if watcher.contains_outbound(self.page, text):
+                    return True
+            else:
+                matches = watcher.outbound_matches(self.page, text, conv_key)
+                if matches is None:
+                    return False
+                if matches - (old_matches or set()):
+                    return True
             self.page.wait_for_timeout(300)
         return False
 

@@ -28,6 +28,7 @@ SCHEMA = (
     handoff_suggested INTEGER DEFAULT 0,
     handoff_reason TEXT,
     guardrail_hits TEXT,
+    llm_error TEXT,
     adopt_status TEXT DEFAULT 'pending',
     final_reply TEXT,
     updated_at TEXT
@@ -45,6 +46,8 @@ SCHEMA = (
     category TEXT DEFAULT '女装',
     price REAL,
     promo_price REAL,
+    promo_price_start_time TEXT,
+    promo_price_end_time TEXT,
     material TEXT,
     fit_type TEXT,
     elasticity TEXT,
@@ -52,8 +55,8 @@ SCHEMA = (
     care_guide TEXT,
     ship_from TEXT,
     ship_time TEXT,
-    support_7d_return INTEGER DEFAULT 1,
-    has_freight_insurance INTEGER DEFAULT 1,
+    support_7d_return INTEGER,
+    has_freight_insurance INTEGER,
     skus_json TEXT,
     extra_json TEXT,
     updated_at TEXT NOT NULL
@@ -95,6 +98,10 @@ SCHEMA = (
     active INTEGER DEFAULT 1,
     updated_at TEXT NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS knowledge_revision (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision BLOB NOT NULL
+    )""",
 )
 
 _SESSION_MIGRATIONS: list[tuple[str, str]] = [
@@ -104,6 +111,7 @@ _SESSION_MIGRATIONS: list[tuple[str, str]] = [
     ("handoff_suggested", "INTEGER DEFAULT 0"),
     ("handoff_reason", "TEXT"),
     ("guardrail_hits", "TEXT"),
+    ("llm_error", "TEXT"),
     ("adopt_status", "TEXT DEFAULT 'pending'"),
     ("final_reply", "TEXT"),
     ("updated_at", "TEXT"),
@@ -122,15 +130,32 @@ def _connect() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def init_db(load_initial_products: Callable[[], list[dict[str, Any]]] | None = None) -> None:
-    """Initialize all database tables and apply non-destructive column migrations."""
+@contextmanager
+def write_transaction() -> Iterator[sqlite3.Connection]:
     with _connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        yield conn
+
+
+def init_db(
+    load_initial_products: Callable[[], list[dict[str, Any]]] | None = None,
+    *, seed_knowledge: Callable[[sqlite3.Connection], Any] | None = None,
+    migrate_knowledge: Callable[[sqlite3.Connection], None] | None = None,
+) -> None:
+    """Initialize all database tables and apply non-destructive column migrations."""
+    with write_transaction() as conn:
         has_catalog = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'products'"
         ).fetchone()
         for statement in SCHEMA:
             conn.execute(statement)
+        conn.execute("INSERT OR IGNORE INTO knowledge_revision VALUES (1, randomblob(16))")
+        for table in ("products", "size_charts", "promotions", "kb_docs"):
+            for operation in ("INSERT", "UPDATE", "DELETE"):
+                conn.execute(f"""CREATE TRIGGER IF NOT EXISTS knowledge_{table}_{operation.lower()}
+                    AFTER {operation} ON {table} BEGIN
+                        UPDATE knowledge_revision SET revision = randomblob(16) WHERE id = 1;
+                    END""")
         existing_cols = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
@@ -138,13 +163,47 @@ def init_db(load_initial_products: Callable[[], list[dict[str, Any]]] | None = N
         for col_name, col_type in _SESSION_MIGRATIONS:
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_type}")
+        product_cols = {row["name"] for row in conn.execute("PRAGMA table_info(products)")}
+        for name in ("promo_price_start_time", "promo_price_end_time"):
+            if name not in product_cols:
+                conn.execute(f"ALTER TABLE products ADD COLUMN {name} TEXT")
         # An existing catalog may be empty because its products were intentionally deleted.
         if has_catalog is None and load_initial_products is not None:
             import_products(load_initial_products(), connection=conn)
+        if has_catalog is None and seed_knowledge is not None:
+            seed_knowledge(conn)
+        elif has_catalog is not None and migrate_knowledge is not None:
+            migrate_knowledge(conn)
+
+
+@contextmanager
+def read_knowledge_snapshot() -> Iterator[tuple[sqlite3.Connection, bytes]]:
+    """Read the revision and all index inputs in the same SQLite snapshot."""
+    with _connect() as conn:
+        conn.execute("BEGIN")
+        row = conn.execute("SELECT revision FROM knowledge_revision WHERE id = 1").fetchone()
+        yield conn, row["revision"]
 
 
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def normalize_catalog_time(value: Any) -> str | None:
+    if value in (None, ""):
+        return None
+    parsed = datetime.fromisoformat(str(value).strip())
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone()
+    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def active_product_promo_price(product: dict[str, Any], now_str: str | None = None) -> float | None:
+    now = now_str or _now()
+    start, end = product.get("promo_price_start_time"), product.get("promo_price_end_time")
+    if end and (not start or start <= now) and now <= end:
+        return product.get("promo_price")
+    return None
 
 
 def _decode_session(row: sqlite3.Row) -> dict[str, Any]:
@@ -173,6 +232,7 @@ def save_session(
     handoff_suggested: bool = False,
     handoff_reason: str | None = None,
     guardrail_hits: list[str] | None = None,
+    llm_error: str | None = None,
 ) -> int:
     """Persist a Copilot assistance session and return its row id."""
     now = _now()
@@ -181,9 +241,9 @@ def save_session(
             """INSERT INTO sessions
                (created_at, buyer_message, history_json, rewritten_query, product_id,
                 product_name, intent, reply, size_reco, citations, confidence, mode,
-                latency_ms, handoff_suggested, handoff_reason, guardrail_hits,
+                latency_ms, handoff_suggested, handoff_reason, guardrail_hits, llm_error,
                 adopt_status, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
             (
                 now,
                 buyer_message,
@@ -201,6 +261,7 @@ def save_session(
                 1 if handoff_suggested else 0,
                 handoff_reason,
                 json.dumps(guardrail_hits or [], ensure_ascii=False),
+                llm_error,
                 now,
             ),
         )
@@ -212,6 +273,19 @@ def get_session(session_id: int) -> dict[str, Any] | None:
     with _connect() as conn:
         row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
     return _decode_session(row) if row else None
+
+
+def quote_deadline(citations: list[dict[str, Any]]) -> str | None:
+    return min((item["valid_until"] for item in citations if item.get("valid_until")), default=None)
+
+
+def session_quote_deadline(session_id: int | None) -> str | None:
+    session = get_session(session_id) if session_id is not None else None
+    return quote_deadline(session["citations"]) if session and session["mode"] != "custom_reply" else None
+
+
+def quote_expired(deadline: str | None) -> bool:
+    return deadline is not None and _now() > deadline
 
 
 def list_sessions(limit: int = 30) -> list[dict[str, Any]]:
@@ -273,18 +347,24 @@ def upsert_product(
 ) -> None:
     """Insert or update a product record."""
     now = _now()
+    start = normalize_catalog_time(product.get("promo_price_start_time"))
+    end = normalize_catalog_time(product.get("promo_price_end_time"))
+    if start and end and start > end:
+        raise ValueError("活动价结束时间应晚于或等于开始时间")
     with (nullcontext(connection) if connection is not None else _connect()) as conn:
         conn.execute(
             """INSERT INTO products
-               (product_id, name, category, price, promo_price, material, fit_type,
+               (product_id, name, category, price, promo_price, promo_price_start_time, promo_price_end_time, material, fit_type,
                 elasticity, thickness, care_guide, ship_from, ship_time,
                 support_7d_return, has_freight_insurance, skus_json, extra_json, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(product_id) DO UPDATE SET
                  name=excluded.name,
                  category=excluded.category,
                  price=excluded.price,
                  promo_price=excluded.promo_price,
+                 promo_price_start_time=excluded.promo_price_start_time,
+                 promo_price_end_time=excluded.promo_price_end_time,
                  material=excluded.material,
                  fit_type=excluded.fit_type,
                  elasticity=excluded.elasticity,
@@ -303,6 +383,8 @@ def upsert_product(
                 product.get("category", "女装"),
                 product.get("price"),
                 product.get("promo_price"),
+                start,
+                end,
                 product.get("material"),
                 product.get("fit_type"),
                 product.get("elasticity"),
@@ -310,8 +392,8 @@ def upsert_product(
                 product.get("care_guide"),
                 product.get("ship_from"),
                 product.get("ship_time"),
-                1 if product.get("support_7d_return", True) else 0,
-                1 if product.get("has_freight_insurance", True) else 0,
+                product.get("support_7d_return"),
+                product.get("has_freight_insurance"),
                 json.dumps(product.get("skus", []), ensure_ascii=False),
                 json.dumps(product.get("extra", {}), ensure_ascii=False),
                 now,
@@ -323,23 +405,24 @@ def _decode_product(row: sqlite3.Row) -> dict[str, Any]:
     item = dict(row)
     item["skus"] = json.loads(item.pop("skus_json") or "[]")
     item["extra"] = json.loads(item.pop("extra_json") or "{}")
-    item["support_7d_return"] = bool(item.get("support_7d_return"))
-    item["has_freight_insurance"] = bool(item.get("has_freight_insurance"))
+    for field in ("support_7d_return", "has_freight_insurance"):
+        if item.get(field) is not None:
+            item[field] = bool(item[field])
     return item
 
 
-def get_product(product_id: str) -> dict[str, Any] | None:
+def get_product(product_id: str, *, connection: sqlite3.Connection | None = None) -> dict[str, Any] | None:
     """Get a single product by product_id."""
-    with _connect() as conn:
+    with (nullcontext(connection) if connection is not None else _connect()) as conn:
         row = conn.execute(
             "SELECT * FROM products WHERE product_id = ?", (product_id,)
         ).fetchone()
     return _decode_product(row) if row else None
 
 
-def list_products() -> list[dict[str, Any]]:
+def list_products(*, connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
     """List all products ordered by product_id."""
-    with _connect() as conn:
+    with (nullcontext(connection) if connection is not None else _connect()) as conn:
         rows = conn.execute("SELECT * FROM products ORDER BY product_id ASC").fetchall()
     return [_decode_product(row) for row in rows]
 
@@ -380,9 +463,11 @@ def replace_size_charts(
             )
 
 
-def get_size_charts(product_id: str) -> list[dict[str, Any]]:
+def get_size_charts(
+    product_id: str, *, connection: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
     """Fetch size chart rows for a product."""
-    with _connect() as conn:
+    with (nullcontext(connection) if connection is not None else _connect()) as conn:
         rows = conn.execute(
             "SELECT * FROM size_charts WHERE product_id = ? ORDER BY id ASC",
             (product_id,),
@@ -390,9 +475,9 @@ def get_size_charts(product_id: str) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
-def upsert_promotion(promo: dict[str, Any]) -> None:
+def upsert_promotion(promo: dict[str, Any], *, connection: sqlite3.Connection | None = None) -> None:
     """Insert or update a promotion rule."""
-    with _connect() as conn:
+    with (nullcontext(connection) if connection is not None else _connect()) as conn:
         conn.execute(
             """INSERT INTO promotions
                (promo_id, title, scope, rule_type, threshold_amount, discount_amount,
@@ -425,9 +510,12 @@ def upsert_promotion(promo: dict[str, Any]) -> None:
         )
 
 
-def list_promotions(active_only: bool = True, now_str: str | None = None) -> list[dict[str, Any]]:
+def list_promotions(
+    active_only: bool = True, now_str: str | None = None,
+    *, connection: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
     """List promotions, optionally filtering to currently active rules."""
-    with _connect() as conn:
+    with (nullcontext(connection) if connection is not None else _connect()) as conn:
         rows = conn.execute("SELECT * FROM promotions ORDER BY promo_id ASC").fetchall()
     now_val = now_str or _now()
     result = []
@@ -445,9 +533,26 @@ def list_promotions(active_only: bool = True, now_str: str | None = None) -> lis
     return result
 
 
-def upsert_kb_doc(doc: dict[str, Any]) -> None:
+def promotion_boundaries(now_str: str, connection: sqlite3.Connection) -> tuple[str | None, str | None]:
+    """Return the next start and the earliest end among currently active promotions."""
+    row = connection.execute(
+        """SELECT MIN(CASE WHEN start_time > ? THEN start_time END) AS next_start,
+                  MIN(CASE WHEN end_time >= ? AND (COALESCE(start_time, '') <= ?)
+                           THEN end_time END) AS next_end
+           FROM (
+              SELECT start_time, end_time FROM promotions
+              UNION ALL
+              SELECT promo_price_start_time, promo_price_end_time FROM products
+              WHERE promo_price IS NOT NULL AND promo_price_end_time IS NOT NULL
+           )""",
+        (now_str, now_str, now_str),
+    ).fetchone()
+    return row["next_start"], row["next_end"]
+
+
+def upsert_kb_doc(doc: dict[str, Any], *, connection: sqlite3.Connection | None = None) -> None:
     """Insert or update a knowledge base document."""
-    with _connect() as conn:
+    with (nullcontext(connection) if connection is not None else _connect()) as conn:
         conn.execute(
             """INSERT INTO kb_docs
                (doc_id, scope, category, title, content, source_type, active, updated_at)
@@ -473,13 +578,15 @@ def upsert_kb_doc(doc: dict[str, Any]) -> None:
         )
 
 
-def list_kb_docs(active_only: bool = True) -> list[dict[str, Any]]:
+def list_kb_docs(
+    active_only: bool = True, *, connection: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
     """List knowledge base documents."""
     query = "SELECT * FROM kb_docs"
     if active_only:
         query += " WHERE active = 1"
     query += " ORDER BY updated_at DESC, doc_id ASC"
-    with _connect() as conn:
+    with (nullcontext(connection) if connection is not None else _connect()) as conn:
         rows = conn.execute(query).fetchall()
     return [dict(r) for r in rows]
 

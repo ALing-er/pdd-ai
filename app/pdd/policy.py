@@ -83,6 +83,7 @@ class AutoSendPolicy:
         *,
         conv_key: str,
         now: datetime | None = None,
+        in_flight: int = 0,
     ) -> Decision:
         now = now or datetime.now()
         cfg = self.cfg
@@ -93,6 +94,8 @@ class AutoSendPolicy:
         reply = (result.get("reply") or "").strip()
         if not reply:
             return Decision("pending", "回复为空")
+        if result.get("llm_error"):
+            return Decision("pending", f"{result['llm_error']}，模板草稿待人工确认")
         if result.get("handoff_suggested"):
             return Decision("pending", f"建议转人工：{result.get('handoff_reason') or ''}".strip())
         if result.get("guardrail_hits"):
@@ -120,11 +123,11 @@ class AutoSendPolicy:
             return Decision("pending", f"会话冷却中（{cfg.conv_cooldown_sec}s）")
 
         self._prune(now)
-        if len(self._sent) >= cfg.rate_per_min:
+        if len(self._sent) + in_flight >= cfg.rate_per_min:
             return Decision("pending", f"全局限速（{cfg.rate_per_min}/min）")
 
         since = (now - timedelta(days=1)).isoformat(timespec="seconds")
-        if store.count_sent_since(since) >= cfg.daily_limit:
+        if store.count_sent_since(since) + in_flight >= cfg.daily_limit:
             return Decision("pending", f"已达当日自动发送上限 {cfg.daily_limit}")
 
         return Decision("send", "")

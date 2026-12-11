@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 
@@ -7,9 +8,9 @@ import httpx
 
 from . import db
 from .config import settings
-from .kb_loader import load_forbidden_rules
+from .kb_loader import STANDARD_REPLY_SOURCE, load_forbidden_rules
 from .product_matcher import AMBIGUOUS_PRODUCT_IDS, resolve_product_match
-from .retriever import HybridRetriever
+from .retriever import HybridRetriever, get_cached_retriever
 from .tools import (
     check_guardrails,
     detect_high_risk_handoff,
@@ -17,6 +18,12 @@ from .tools import (
     parse_body_metrics,
     recommend_size,
 )
+
+logger = logging.getLogger(__name__)
+
+
+class LlmRequestError(RuntimeError):
+    pass
 
 INTENT_RULES: list[tuple[str, tuple[str, ...]]] = [
     (
@@ -26,7 +33,7 @@ INTENT_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("size_advice", ("尺码", "码数", "穿多大", "穿什么码", "穿几码", "斤", "公斤", "kg", "身高", "体重", "偏大", "偏小")),
     ("promotion_price", ("优惠", "活动", "券", "满减", "折扣", "多少钱", "便宜", "价保", "拍立减")),
     ("logistics_shipping", ("快递", "发货", "物流", "几天到", "什么时候发", "包邮", "催发", "偏远", "发出", "明天到", "今天发", "几天能到", "顺丰")),
-    ("after_sales", ("退货", "换货", "退换", "退款", "退钱", "退掉", "运费险", "无理由", "吊牌", "洗了")),
+    ("after_sales", ("退货", "换货", "退换", "退款", "退钱", "退掉", "运费险", "无理由", "可以退", "能退吗", "吊牌", "洗了")),
     ("order_modify", ("改地址", "换颜色", "换尺码", "备注", "修改订单")),
     (
         "product_spec",
@@ -147,6 +154,7 @@ def _build_template_reply(
     handoff_suggested: bool,
     handoff_reason: str | None,
     pdd_sop: dict[str, Any] | None = None,
+    buyer_message: str = "",
 ) -> str:
     """Deterministic template fallback reply when LLM API key is absent or unavailable."""
     shop = settings.shop_name
@@ -162,6 +170,14 @@ def _build_template_reply(
 
     if intent == "chitchat":
         return f"亲您好，欢迎光临{shop}！请问您关注哪款衣服呢？可以发我商品或身高体重，我马上帮您看～"
+
+    if intent == "promotion_price" and any(word in buyer_message for word in ("优惠", "券", "满减", "活动", "折扣")):
+        product_scope = f"product:{product['product_id']}" if product else None
+        promos = [ref for ref in citations if ref["category"] == "promotion"]
+        scoped = [ref for ref in promos if ref["scope"] == product_scope]
+        relevant = scoped or [ref for ref in promos if ref["scope"] == "global"]
+        if relevant:
+            return "\n".join(f"亲，为您核对到【{ref['title']}】说明：{ref['content']}" for ref in relevant[:2])
 
     segments: list[str] = []
     if size_reco:
@@ -266,9 +282,18 @@ def _call_llm(
             resp = client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
-        return data["choices"][0]["message"]["content"].strip()
-    except Exception:
-        return None
+        content = data["choices"][0]["message"]["content"]
+        if not isinstance(content, str) or not content.strip():
+            raise LlmRequestError("模型返回空回复")
+        return content.strip()
+    except httpx.TimeoutException as exc:
+        raise LlmRequestError("模型请求超时") from exc
+    except httpx.HTTPStatusError as exc:
+        raise LlmRequestError(f"模型接口返回 HTTP {exc.response.status_code}") from exc
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        raise LlmRequestError("模型连接异常") from exc
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise LlmRequestError("模型响应格式异常") from exc
 
 
 def match_custom_reply(
@@ -284,13 +309,15 @@ def match_custom_reply(
     if product_id:
         allowed_scopes.add(f"product:{product_id}")
 
-    best: tuple[tuple[int, int, int], dict[str, Any]] | None = None
+    faq_msg = msg.strip(" \t\r\n。！!？?，,～~")
+    best: tuple[tuple[int, int, int, int], dict[str, Any]] | None = None
     for doc in db.list_kb_docs(active_only=True):
         if doc.get("category") != "custom_reply":
             continue
         scope = doc.get("scope", "global")
         if scope not in allowed_scopes:
             continue
+        is_faq = doc.get("source_type") == STANDARD_REPLY_SOURCE
         raw_triggers = str(doc.get("title") or "").replace("，", ",").replace("｜", "|")
         triggers = [
             normalize_ecommerce_query(t).strip().lower()
@@ -301,12 +328,12 @@ def match_custom_reply(
         for trig in triggers:
             if not trig:
                 continue
-            exact = 1 if msg == trig else 0
-            contains = 1 if (len(trig) >= 2 and trig in msg) else 0
+            exact = (faq_msg if is_faq else msg) == trig
+            contains = not is_faq and len(trig) >= 2 and trig in msg
             if not exact and not contains:
                 continue
             scope_prio = 2 if (product_id and scope == f"product:{product_id}") else 1
-            rank = (exact, scope_prio, len(trig))
+            rank = (int(not is_faq), int(exact), scope_prio, len(trig))
             if best is None or rank > best[0]:
                 best = (rank, doc)
 
@@ -378,29 +405,39 @@ def assist_reply(
             combined_for_size = "\n".join(size_turns)
             size_reco = recommend_size(product_id, combined_for_size, charts, product)
 
-    active_retriever = retriever or HybridRetriever()
-    k = top_k or settings.rag_top_k
-    citations = active_retriever.search(
-        query=rewritten,
-        product_id=product_id,
-        top_k=k,
-        mode=retrieval_mode,
-        enable_scope_filter=enable_scope_filter,
-    )
-
     custom_hit = None if has_high_risk else match_custom_reply(buyer_message, product_id)
+    citations: list[dict[str, Any]] = []
+    if not custom_hit or custom_hit.get("source_type") != STANDARD_REPLY_SOURCE:
+        active_retriever = retriever or get_cached_retriever()
+        citations = active_retriever.search(
+            query=rewritten,
+            product_id=product_id,
+            top_k=top_k or settings.rag_top_k,
+            mode=retrieval_mode,
+            enable_scope_filter=enable_scope_filter,
+        )
+
+    unknown_benefits = []
+    if product and intent == "after_sales" and not has_high_risk:
+        question = normalize_ecommerce_query(buyer_message)
+        if product["has_freight_insurance"] is None and "运费险" in question:
+            unknown_benefits.append("运费险")
+        if product["support_7d_return"] is None and any(word in question for word in ("无理由", "能退", "可以退", "支持退", "可退")):
+            unknown_benefits.append("退换货资格")
+        if unknown_benefits and custom_hit and custom_hit.get("doc_id") == "custom_default_return_exchange":
+            custom_hit = None
 
     llm_reply = None
-    if not has_high_risk and not custom_hit:
-        llm_reply = _call_llm(
-            buyer_message=buyer_message,
-            rewritten_query=rewritten,
-            intent=intent,
-            product=product,
-            size_reco=size_reco,
-            citations=citations,
-            history=history,
-        )
+    llm_error = None
+    if not has_high_risk and not custom_hit and not unknown_benefits:
+        try:
+            llm_reply = _call_llm(
+                buyer_message=buyer_message, rewritten_query=rewritten, intent=intent,
+                product=product, size_reco=size_reco, citations=citations, history=history,
+            )
+        except LlmRequestError as exc:
+            llm_error = str(exc)
+            logger.warning("%s，模板草稿待人工确认", llm_error)
 
     # Confidence calculation combines top retrieval signal and deterministic tool hit
     top_signal = max((c.get("confidence_signal", 0.0) for c in citations), default=0.0)
@@ -436,6 +473,10 @@ def assist_reply(
         handoff_reasons.append(f"命中高危/人工词：{'、'.join(risk_keywords)}")
     if ambiguous_product_ids:
         handoff_reasons.append(AMBIGUOUS_PRODUCT_IDS)
+    if llm_error:
+        handoff_reasons.append(f"{llm_error}，模板草稿待人工确认")
+    if unknown_benefits and not custom_hit:
+        handoff_reasons.append(f"商品保障待核实（{'、'.join(unknown_benefits)}）")
     if intent != "chitchat" and confidence < threshold and not (
         size_reco and size_reco.get("status") == "matched"
     ):
@@ -451,6 +492,9 @@ def assist_reply(
     if custom_hit:
         mode = "custom_reply"
         raw_reply = custom_hit["content"]
+    elif unknown_benefits:
+        mode = "template"
+        raw_reply = f"亲，这款商品的{'和'.join(unknown_benefits)}还需要核实，请以商品详情或订单页面显示为准。"
     else:
         mode = "llm" if llm_reply else "template"
         raw_reply = llm_reply or _build_template_reply(
@@ -461,6 +505,7 @@ def assist_reply(
             handoff_suggested=handoff_suggested,
             handoff_reason=handoff_reason,
             pdd_sop=pdd_sop,
+            buyer_message=buyer_message,
         )
 
     guardrail_res = check_guardrails(raw_reply, rules)
@@ -491,6 +536,7 @@ def assist_reply(
             handoff_suggested=handoff_suggested,
             handoff_reason=handoff_reason,
             guardrail_hits=guardrail_hits,
+            llm_error=llm_error,
         )
 
     return {
@@ -512,4 +558,5 @@ def assist_reply(
         "pdd_sop": pdd_sop,
         "latency_ms": latency_ms,
         "mode": mode,
+        "llm_error": llm_error,
     }

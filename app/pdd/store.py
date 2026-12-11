@@ -8,9 +8,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -30,6 +31,12 @@ CREATE TABLE IF NOT EXISTS pdd_events (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pdd_events_conv ON pdd_events(conv_key, id);
+
+CREATE TABLE IF NOT EXISTS pdd_reply_work (
+    event_id INTEGER PRIMARY KEY,
+    payload TEXT NOT NULL,
+    grouped INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS pdd_outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -56,6 +63,7 @@ CREATE TABLE IF NOT EXISTS pdd_outbox (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pdd_outbox_event
     ON pdd_outbox(event_id) WHERE event_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_pdd_outbox_status ON pdd_outbox(status, id);
+CREATE INDEX IF NOT EXISTS idx_pdd_outbox_conv_event ON pdd_outbox(conv_key, event_id);
 
 CREATE TABLE IF NOT EXISTS pdd_conv_state (
     conv_key TEXT PRIMARY KEY,
@@ -64,6 +72,7 @@ CREATE TABLE IF NOT EXISTS pdd_conv_state (
     history_after_event_id INTEGER DEFAULT 0,
     ai_intro_sent INTEGER DEFAULT 0,
     handoff_active INTEGER DEFAULT 0,
+    handoff_revision INTEGER NOT NULL DEFAULT 0,
     handoff_reason TEXT DEFAULT '',
     handoff_at TEXT,
     last_seen_at TEXT,
@@ -99,6 +108,33 @@ def _iso(dt: datetime | None = None) -> str:
 
 
 @contextmanager
+def bridge_lock() -> Iterator[None]:
+    """Only one bridge should claim or recover sends for a database."""
+    path = settings.db_path.with_suffix(settings.db_path.suffix + ".bridge.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise RuntimeError("该数据库已有桥接进程正在运行") from exc
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("该数据库已有桥接进程正在运行") from exc
+        yield
+
+
+@contextmanager
 def _connect() -> Iterator[sqlite3.Connection]:
     settings.db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(settings.db_path), timeout=10)
@@ -115,6 +151,7 @@ def _connect() -> Iterator[sqlite3.Connection]:
 def init_schema() -> None:
     with _connect() as conn:
         conn.executescript(SCHEMA)
+        conn.execute("BEGIN IMMEDIATE")
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(pdd_conv_state)").fetchall()}
         if "product_id" not in cols:
             conn.execute("ALTER TABLE pdd_conv_state ADD COLUMN product_id TEXT")
@@ -128,6 +165,8 @@ def init_schema() -> None:
             conn.execute("ALTER TABLE pdd_conv_state ADD COLUMN handoff_reason TEXT DEFAULT ''")
         if "handoff_at" not in cols:
             conn.execute("ALTER TABLE pdd_conv_state ADD COLUMN handoff_at TEXT")
+        if "handoff_revision" not in cols:
+            conn.execute("ALTER TABLE pdd_conv_state ADD COLUMN handoff_revision INTEGER NOT NULL DEFAULT 0")
 
 
 # ------------------------------------------------------------------ events
@@ -139,6 +178,7 @@ def insert_event(
     text: str,
     at: str | None = None,
     is_baseline: bool = False,
+    work: dict[str, Any] | None = None,
 ) -> tuple[int, bool]:
     """插入一条消息事件；event_key 唯一，重复返回已有 id 且 created=False。"""
     created_at = _iso()
@@ -161,11 +201,35 @@ def insert_event(
             ),
         )
         if cur.rowcount:
+            if work is not None:
+                state = conn.execute("SELECT handoff_revision FROM pdd_conv_state WHERE conv_key = ?", (conv_key,)).fetchone()
+                payload = {**work, "handoff_revision": state[0] if state else 0}
+                conn.execute("INSERT INTO pdd_reply_work (event_id, payload) VALUES (?, ?)",
+                             (cur.lastrowid, json.dumps(payload, ensure_ascii=False)))
             return int(cur.lastrowid), True
         row = conn.execute(
             "SELECT id FROM pdd_events WHERE event_key = ?", (event_key,)
         ).fetchone()
         return (int(row["id"]) if row else 0), False
+
+
+def list_reply_work() -> list[dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute("""SELECT e.*, w.payload, w.grouped FROM pdd_reply_work w
+                               JOIN pdd_events e ON e.id = w.event_id ORDER BY e.id""").fetchall()
+    return [{**dict(row), "payload": json.loads(row["payload"])} for row in rows]
+
+
+def save_reply_turn(event_ids: tuple[int, ...], turn: dict[str, Any]) -> None:
+    with _connect() as conn:
+        conn.executemany("DELETE FROM pdd_reply_work WHERE event_id = ?", ((event_id,) for event_id in event_ids))
+        conn.execute("INSERT OR REPLACE INTO pdd_reply_work VALUES (?, ?, 1)",
+                     (turn["event_id"], json.dumps(turn, ensure_ascii=False)))
+
+
+def finish_reply_work(event_ids: tuple[int, ...]) -> None:
+    with _connect() as conn:
+        conn.executemany("DELETE FROM pdd_reply_work WHERE event_id = ?", ((event_id,) for event_id in event_ids))
 
 
 def recent_duplicate(
@@ -216,6 +280,34 @@ def last_outbound_event_id(conv_key: str) -> int:
         ).fetchone()
     return int(row["max_id"] or 0) if row else 0
 
+
+def turn_history(conv_key: str, first_event_id: int, after_id: int, limit: int = 8) -> list[dict[str, str]]:
+    observed = recent_messages(conv_key, limit=limit, before_id=first_event_id, after_id=after_id)
+    with _connect() as conn:
+        sent = conn.execute(
+            """SELECT event_id, reply FROM pdd_outbox
+               WHERE conv_key = ? AND status = 'sent' AND event_id > ? AND event_id < ?
+               ORDER BY event_id DESC LIMIT ?""",
+            (conv_key, after_id, first_event_id, limit),
+        ).fetchall()
+
+    history = [(row["id"], 0, row["direction"], row["text"]) for row in observed
+               if row["direction"] in {"in", "out"}]
+    # When several turns arrived before the first reply, that reply's DOM event ID
+    # is newer than their inbound IDs. Place it after the inbound turn it answered.
+    matched = set()
+    for row in sent:
+        anchor = row["event_id"]
+        normalized = " ".join(row["reply"].split())
+        for event_id, rank, direction, text in history:
+            if (rank == 0 and direction == "out" and event_id > anchor and event_id not in matched
+                    and " ".join(text.split()) == normalized):
+                matched.add(event_id)
+                break
+        else:
+            history.append((anchor, 1, "out", row["reply"]))
+    return [{"role": "buyer" if direction == "in" else "agent", "content": text}
+            for _, _, direction, text in sorted(history)[-limit:]]
 
 def list_events(conv_key: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
     with _connect() as conn:
@@ -286,6 +378,8 @@ def create_outbox(
                 0,
             ),
         )
+        if event_id is not None:
+            conn.execute("DELETE FROM pdd_reply_work WHERE event_id = ?", (event_id,))
         return int(cur.lastrowid) if cur.rowcount else None
 
 
@@ -297,9 +391,13 @@ def get_outbox(item_id: int) -> dict[str, Any] | None:
 
 def list_outbox(status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
     with _connect() as conn:
-        if status:
+        if status == "review":
+            rows = conn.execute("""SELECT * FROM pdd_outbox WHERE status IN ('pending', 'uncertain', 'needs_human')
+                                   ORDER BY status = 'uncertain' DESC, id ASC LIMIT ?""", (limit,)).fetchall()
+        elif status:
+            order = "ASC" if status == "pending" else "DESC"
             rows = conn.execute(
-                "SELECT * FROM pdd_outbox WHERE status = ? ORDER BY id DESC LIMIT ?",
+                f"SELECT * FROM pdd_outbox WHERE status = ? ORDER BY id {order} LIMIT ?",
                 (status, limit),
             ).fetchall()
         else:
@@ -307,6 +405,17 @@ def list_outbox(status: str | None = None, limit: int = 50) -> list[dict[str, An
                 "SELECT * FROM pdd_outbox ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
     return [dict(r) for r in rows]
+
+
+def has_earlier_pending_reply(conv_key: str, event_id: int | None) -> bool:
+    if event_id is None:
+        return False
+    with _connect() as conn:
+        return conn.execute(
+            """SELECT 1 FROM pdd_outbox
+               WHERE conv_key = ? AND event_id < ? AND status IN ('pending', 'uncertain') LIMIT 1""",
+            (conv_key, event_id),
+        ).fetchone() is not None
 
 
 def update_outbox(item_id: int, **fields: Any) -> None:
@@ -330,6 +439,58 @@ def update_outbox(item_id: int, **fields: Any) -> None:
             f"UPDATE pdd_outbox SET {assignments} WHERE id = ?",
             (*updates.values(), item_id),
         )
+
+
+def claim_manual_send(item_id: int) -> bool:
+    with _connect() as conn:
+        return conn.execute(
+            "UPDATE pdd_outbox SET status='sending', updated_at=? WHERE id=? AND status IN ('pending','needs_human')",
+            (_iso(), item_id),
+        ).rowcount > 0
+
+
+def _hold_uncertain_send(conn: sqlite3.Connection, item: sqlite3.Row, reason: str, latency_ms: int | None = None) -> None:
+    conn.execute(
+        """UPDATE pdd_outbox SET status='uncertain', reason=?, error=?,
+           latency_ms=COALESCE(?, latency_ms), updated_at=? WHERE id=?""",
+        (reason, reason, latency_ms, _iso(), item["id"]),
+    )
+    state = conn.execute("SELECT handoff_active FROM pdd_conv_state WHERE conv_key=?", (item["conv_key"],)).fetchone()
+    if not state or not state[0]:
+        set_handoff(item["conv_key"], reason, item["conv_title"], connection=conn)
+
+
+def mark_send_uncertain(item_id: int, reason: str, latency_ms: int | None = None) -> None:
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM pdd_outbox WHERE id=? AND status='sending'", (item_id,)).fetchone()
+        if row:
+            _hold_uncertain_send(conn, row, reason, latency_ms)
+
+
+def recover_interrupted_sends() -> int:
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute("SELECT * FROM pdd_outbox WHERE status='sending'").fetchall()
+        for row in rows:
+            _hold_uncertain_send(conn, row, "桥接在发送期间中断，请在拼多多核对发送结果")
+        recovered = len(rows)
+        commands = conn.execute("SELECT id, payload FROM pdd_commands WHERE type='send_outbox' AND status='running'").fetchall()
+        for command in commands:
+            try:
+                item_id = int(json.loads(command["payload"])["outbox_id"])
+            except (ValueError, TypeError, KeyError):
+                item_id = -1
+            item = conn.execute("SELECT * FROM pdd_outbox WHERE id=?", (item_id,)).fetchone()
+            # Older versions did not claim the outbox before clicking. A running legacy command may have sent.
+            if item and item["status"] in {"pending", "needs_human"}:
+                _hold_uncertain_send(conn, item, "人工确认命令在中断前已开始，请核对发送结果")
+                recovered += 1
+            sent = bool(item and item["status"] == "sent")
+            result = {"ok": True, "outbox_id": item_id} if sent else {"error": "发送命令已中断，请核对会话"}
+            conn.execute("UPDATE pdd_commands SET status=?, result=?, processed_at=? WHERE id=?",
+                         ("done" if sent else "failed", json.dumps(result, ensure_ascii=False), _iso(), command["id"]))
+        return recovered
 
 
 def outbox_counts() -> dict[str, int]:
@@ -418,17 +579,20 @@ def mark_ai_intro_sent(conv_key: str, conv_title: str | None = None) -> None:
         )
 
 
-def set_handoff(conv_key: str, reason: str, conv_title: str | None = None) -> None:
+def set_handoff(
+    conv_key: str, reason: str, conv_title: str | None = None, *, connection: sqlite3.Connection | None = None,
+) -> None:
     """标记该会话进入人工接待状态，直到人工手动点击「AI托管」才恢复自动回复。"""
     now_iso = _iso()
-    with _connect() as conn:
+    with (nullcontext(connection) if connection is not None else _connect()) as conn:
         conn.execute(
             """
-            INSERT INTO pdd_conv_state (conv_key, conv_title, handoff_active, handoff_reason, handoff_at, updated_at)
-            VALUES (?, ?, 1, ?, ?, ?)
+            INSERT INTO pdd_conv_state (conv_key, conv_title, handoff_active, handoff_revision, handoff_reason, handoff_at, updated_at)
+            VALUES (?, ?, 1, 1, ?, ?, ?)
             ON CONFLICT(conv_key) DO UPDATE SET
                 conv_title = CASE WHEN excluded.conv_title != '' THEN excluded.conv_title ELSE pdd_conv_state.conv_title END,
                 handoff_active = 1,
+                handoff_revision = pdd_conv_state.handoff_revision + 1,
                 handoff_reason = excluded.handoff_reason,
                 handoff_at = excluded.handoff_at,
                 updated_at = excluded.updated_at
@@ -460,7 +624,7 @@ def clear_handoff(conv_key: str, *, resolve_outbox: bool = True) -> dict[str, An
                 """
                 UPDATE pdd_outbox
                 SET status = 'skipped', reason = '人工处理完成，已交回AI托管', updated_at = ?
-                WHERE conv_key = ? AND status IN ('pending', 'needs_human')
+                WHERE conv_key = ? AND status IN ('pending', 'needs_human', 'uncertain')
                 """,
                 (now_iso, conv_key),
             )
@@ -557,7 +721,7 @@ def requeue_stale_commands(seconds: int = 120) -> int:
     cutoff = _iso(_now() - timedelta(seconds=seconds))
     with _connect() as conn:
         cur = conn.execute(
-            "UPDATE pdd_commands SET status = 'pending' WHERE status = 'running' AND created_at < ?",
+            "UPDATE pdd_commands SET status = 'pending' WHERE status = 'running' AND created_at <= ?",
             (cutoff,),
         )
         return int(cur.rowcount)

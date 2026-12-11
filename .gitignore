@@ -12,6 +12,7 @@ __pycache__/
 data/app.db
 data/app.db-shm
 data/app.db-wal
+*.bridge.lock
 data/pdd/edge-profile/
 data/pdd/copilot-profile/
 data/pdd/bridge.log

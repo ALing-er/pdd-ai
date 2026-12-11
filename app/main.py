@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -12,8 +13,8 @@ from pydantic import BaseModel, Field
 from . import db
 from .agent import assist_reply
 from .config import settings
-from .importers import build_preview, commit_import
-from .kb_loader import import_products_csv, load_kb_from_disk, read_catalog_file
+from .importers import MAX_FILE_BYTES, build_preview, commit_import
+from .kb_loader import import_products_csv, initialize_kb, load_kb_from_disk
 from .pdd import store as pdd_store
 from .pdd import win_topmost
 from .pdd.settings import load_pdd_settings
@@ -22,9 +23,8 @@ from .tools import check_guardrails
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    db.init_db(load_initial_products=read_catalog_file)
+    initialize_kb()
     pdd_store.init_schema()
-    load_kb_from_disk(include_products=False)
     yield
 
 
@@ -80,6 +80,8 @@ class ProductCreateRequest(BaseModel):
     category: str = "女装"
     price: float | None = None
     promo_price: float | None = None
+    promo_price_start_time: str | None = None
+    promo_price_end_time: str | None = None
     material: str | None = None
     fit_type: str | None = None
     elasticity: str | None = None
@@ -87,8 +89,8 @@ class ProductCreateRequest(BaseModel):
     care_guide: str | None = None
     ship_from: str | None = None
     ship_time: str | None = None
-    support_7d_return: bool = True
-    has_freight_insurance: bool = True
+    support_7d_return: bool | None = None
+    has_freight_insurance: bool | None = None
     skus: list[str] = Field(default_factory=list)
     size_charts: list[SizeChartItem] | None = None
 
@@ -213,6 +215,7 @@ def get_analytics() -> dict[str, Any]:
 def get_products() -> dict[str, Any]:
     products = db.list_products()
     for p in products:
+        p["active_promo_price"] = db.active_product_promo_price(p)
         p["size_charts"] = db.get_size_charts(p["product_id"])
     return {"items": products}
 
@@ -221,9 +224,13 @@ def get_products() -> dict[str, Any]:
 def create_or_update_product(req: ProductCreateRequest) -> dict[str, Any]:
     payload = req.model_dump()
     charts = payload.pop("size_charts", None)
-    db.upsert_product(payload)
-    if charts is not None:
-        db.replace_size_charts(req.product_id, charts)
+    try:
+        with db.write_transaction() as conn:
+            db.upsert_product(payload, connection=conn)
+            if charts is not None:
+                db.replace_size_charts(req.product_id, charts, connection=conn)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"请检查商品活动价有效时间（{exc}）") from exc
     return {"ok": True, "product_id": req.product_id}
 
 
@@ -240,19 +247,11 @@ def import_products_from_csv(req: CsvImportRequest) -> dict[str, Any]:
     return {"ok": True, "imported": count}
 
 
-@app.post("/api/import/preview")
-async def preview_import_file(
-    file: UploadFile = File(...),
-    default_scope: str = Form("global"),
-    default_category: str = Form("policy"),
-) -> dict[str, Any]:
-    """解析上传文件并返回新增/更新/错误行预览，此步骤不写数据库。"""
-    filename = file.filename or "upload"
-    content = await file.read()
+def _parse_import_file(file: UploadFile, default_scope: str, default_category: str) -> dict[str, Any]:
     try:
         return build_preview(
-            filename,
-            content,
+            file.filename or "upload",
+            file.file.read(MAX_FILE_BYTES + 1),
             default_scope=default_scope.strip() or "global",
             default_category=default_category.strip() or "policy",
         )
@@ -260,6 +259,42 @@ async def preview_import_file(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/import/preview")
+def preview_import_file(
+    file: UploadFile = File(...),
+    default_scope: str = Form("global"),
+    default_category: str = Form("policy"),
+) -> dict[str, Any]:
+    """解析上传文件并返回新增/更新/错误行预览，此步骤不写数据库。"""
+    return _parse_import_file(file, default_scope, default_category)
+
+
+@app.post("/api/import/upload")
+def upload_import_file(
+    file: UploadFile = File(...),
+    default_scope: str = Form("global"),
+    default_category: str = Form("policy"),
+) -> dict[str, Any]:
+    """上传商品后直接导入有效行，其他文件返回预览。"""
+    parsed = _parse_import_file(file, default_scope, default_category)
+    if parsed["kind"] != "product":
+        return parsed
+
+    result = commit_import("product", parsed["items"])
+    errors = sorted(parsed["errors"] + result["errors"], key=lambda error: error["row"])
+    return {
+        "ok": True,
+        "filename": parsed["filename"],
+        "kind": "product",
+        "imported": result["imported"],
+        "summary": {
+            "total": parsed["summary"]["total"], "new": result["new"],
+            "update": result["update"], "error": len(errors),
+        },
+        "errors": errors,
+    }
 
 
 @app.post("/api/import/commit")
@@ -322,17 +357,24 @@ def reload_kb() -> dict[str, Any]:
 # 拼多多实时接待桥接（app/pdd）：无官方接口，CDP + DOM 采集/发送
 # bridge 进程写库，这里只做读取与审批，避免 FastAPI 进程直接驱动浏览器
 # --------------------------------------------------------------------------
-def _bridge_online() -> bool:
-    state = pdd_store.get_state("bridge") or {}
-    return str(state.get("status")) == "running"
+def _bridge_online(state: dict[str, Any] | None = None) -> bool:
+    state = state if state is not None else pdd_store.get_state("bridge") or {}
+    if state.get("status") != "running":
+        return False
+    try:
+        updated = datetime.fromisoformat(state["updated_at"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return 0 <= (datetime.now(updated.tzinfo) - updated).total_seconds() < 30
 
 
 @app.get("/api/pdd/status")
 def pdd_status() -> dict[str, Any]:
     cfg = load_pdd_settings()
+    bridge = pdd_store.get_state("bridge") or {}
     return {
-        "bridge": pdd_store.get_state("bridge") or {},
-        "bridge_online": _bridge_online(),
+        "bridge": bridge,
+        "bridge_online": _bridge_online(bridge),
         "outbox": pdd_store.outbox_counts(),
         "handoff_convs": pdd_store.list_handoff_convs(),
         "config": cfg.as_public_dict(),
@@ -384,6 +426,8 @@ def pdd_outbox_send(item_id: int) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"当前状态不可发送：{item['status']}")
     if not str(item["reply"]).strip():
         raise HTTPException(status_code=400, detail="该条没有可用回复，需人工撰写")
+    if db.quote_expired(db.session_quote_deadline(item["session_id"])):
+        raise HTTPException(status_code=409, detail="草稿引用的活动已到期，请重新核对价格")
     command_id = pdd_store.enqueue_command("send_outbox", {"outbox_id": item_id})
     return {
         "ok": True,

@@ -10,7 +10,7 @@
  */
 (function () {
   var KEY = "__ALING_PDD__";
-  if (window[KEY] && window[KEY].version >= 8) return;
+  if (window[KEY] && window[KEY].version >= 9) return;
 
   var CFG = window.__ALING_PDD_CONFIG__ || {};
   var cfg = {
@@ -50,7 +50,7 @@
   }
 
   var state = {
-    version: 8,
+    version: 9,
     seq: 0,
     mid: 0,
     startedAt: Date.now(),
@@ -356,21 +356,33 @@
     return null;
   }
 
-  function buyerUid(active) {
+  function panelBuyerUid(list) {
     // 拼多多：消息气泡组件带 currentuid；左侧会话项 data-random="<uid>-0-unTimeout"
-    var list = state.list;
-    if (list) {
-      var el = list.querySelector("[currentuid]");
-      var v = el && el.getAttribute("currentuid");
-      if (v && /^\d{4,}$/.test(v)) return v;
-    }
-    if (active) {
-      var box = active.matches("[data-random]") ? active : active.querySelector("[data-random]");
-      var r = box && box.getAttribute("data-random");
-      var m = r && /^(\d{4,})-/.exec(r);
-      if (m) return m[1];
+    var el = list && list.querySelector("[currentuid]");
+    var v = el && el.getAttribute("currentuid");
+    return v && /^\d{4,}$/.test(v) ? v : "";
+  }
+
+  function activeBuyerUid(active) {
+    if (!active) return "";
+    var box = active.matches("[data-random]") ? active : active.querySelector("[data-random]");
+    var r = box && box.getAttribute("data-random");
+    var m = r && /^(\d{4,})-/.exec(r);
+    if (m) return m[1];
+    var attrs = ["data-uid", "data-id", "data-key", "data-buyer-id", "data-customer-id", "data-uin"];
+    for (var i = 0; i < attrs.length; i++) {
+      var v = active.getAttribute(attrs[i]);
+      if (v) return v;
     }
     return "";
+  }
+
+  function isSendTarget(key) {
+    var list = pickList(true);
+    if (!list || detectOffline()) return false;
+    var activeUid = activeBuyerUid(firstVisible(cfg.activeConvSelectors) || activeConvNode());
+    var panelUid = panelBuyerUid(list);
+    return !!activeUid && key === "uid:" + activeUid && (panelUid ? panelUid === activeUid : !cfg.strictList);
   }
 
   function convInfo() {
@@ -380,23 +392,16 @@
     if (!title && active) title = textOf(active).slice(0, 40);
 
     var key = "";
-    var uid = buyerUid(active);
+    var uid = panelBuyerUid(state.list) || activeBuyerUid(active);
     if (uid) key = "uid:" + uid;
     if (!key && active) {
-      var attrs = ["data-uid", "data-id", "data-key", "data-buyer-id", "data-customer-id", "data-uin"];
-      for (var i = 0; i < attrs.length; i++) {
-        var v = active.getAttribute(attrs[i]);
-        if (v) { key = "uid:" + v; break; }
+      // 退化为 DOM 节点标记：同一会话在页面不重渲染时保持稳定
+      var marker = active.getAttribute("data-aling-conv");
+      if (!marker) {
+        marker = "c" + (++state.mid);
+        active.setAttribute("data-aling-conv", marker);
       }
-      if (!key) {
-        // 退化为 DOM 节点标记：同一会话在页面不重渲染时保持稳定
-        var marker = active.getAttribute("data-aling-conv");
-        if (!marker) {
-          marker = "c" + (++state.mid);
-          active.setAttribute("data-aling-conv", marker);
-        }
-        key = "dom:" + marker;
-      }
+      key = "dom:" + marker;
     }
     if (!key) {
       // 只保留“非全星号”的昵称，避免 PDD 脱敏后的 ** 撞车
@@ -415,6 +420,17 @@
     }
   }
 
+  function messageId(row) {
+    var rid = row.id && /(\d{10,})$/.exec(row.id);
+    if (rid) return "p" + rid[1];
+    var mid = row.getAttribute("data-aling-mid2");
+    if (!mid) {
+      mid = "m" + (++state.mid);
+      row.setAttribute("data-aling-mid2", mid);
+    }
+    return mid;
+  }
+
   function scan() {
     try {
       var list = pickList(false);
@@ -426,6 +442,9 @@
         return;
       }
       var listRect = rect(list);
+      var activeUid = activeBuyerUid(firstVisible(cfg.activeConvSelectors) || activeConvNode());
+      var panelUid = panelBuyerUid(list);
+      if (activeUid && panelUid && activeUid !== panelUid) return;
       var conv = convInfo();
       var convChanged = false;
       if (!state.conv || state.conv.key !== conv.key) {
@@ -454,13 +473,10 @@
         // 拼多多行 id 形如 middlePanel_list_<毫秒时间戳>，跨刷新稳定，优先使用
         var rid = row.id && /(\d{10,})$/.exec(row.id);
         var msgTs = rid ? Number(rid[1]) : 0;
-        var mid = rid ? ("p" + rid[1]) : row.getAttribute("data-aling-mid2");
-        if (!mid) {
-          mid = "m" + (++state.mid);
-          row.setAttribute("data-aling-mid2", mid);
-        }
-        if (state.seen[mid]) continue;
-        state.seen[mid] = 1;
+        var mid = messageId(row);
+        var eventKey = conv.key + "|" + mid;
+        if (state.seen[eventKey]) continue;
+        state.seen[eventKey] = 1;
         state.seenCount++;
 
         var card = extractCard(row);
@@ -584,17 +600,23 @@
   }
 
   function containsOutbound(text) {
+    return outboundMatches(text).length > 0;
+  }
+
+  function outboundMatches(text, key) {
+    if (key && !isSendTarget(key)) return null;
     var target = norm(text);
-    if (!target) return false;
+    if (!target) return [];
     var list = pickList(false);
-    if (!list) return false;
+    if (!list) return [];
     var rows = rowNodes(list);
     var lr = rect(list);
+    var ids = [];
     for (var i = rows.length - 1; i >= 0; i--) {
       if (directionOf(rows[i], lr) !== "out") continue;
-      if (norm(cleanText(rows[i])) === target) return true;
+      if (norm(cleanText(rows[i])) === target) ids.push(messageId(rows[i]));
     }
-    return false;
+    return ids;
   }
 
   function composer() {
@@ -611,6 +633,39 @@
       }
     }
     return null;
+  }
+
+  var sendGuard = null;
+  var sendEvents = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "keydown"];
+
+  function disarmSend() {
+    if (!sendGuard) return false;
+    for (var i = 0; i < sendEvents.length; i++) {
+      window.removeEventListener(sendEvents[i], sendGuard.listener, true);
+    }
+    var blocked = sendGuard.blocked;
+    sendGuard = null;
+    return blocked;
+  }
+
+  function armSend(key, text) {
+    disarmSend();
+    function matches() {
+      var input = composer();
+      return !!input && isSendTarget(key) && norm(input.value || textOf(input)) === norm(text);
+    }
+    if (!matches()) return false;
+    sendGuard = { blocked: false, listener: function (event) {
+      if (event.type === "keydown" && event.key !== "Enter") return;
+      if (!sendGuard.blocked && matches()) return;
+      sendGuard.blocked = true;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }};
+    for (var i = 0; i < sendEvents.length; i++) {
+      window.addEventListener(sendEvents[i], sendGuard.listener, true);
+    }
+    return true;
   }
 
   function pendingConvs() {
@@ -673,13 +728,17 @@
   }
 
   window[KEY] = {
-    version: 8,
+    version: 9,
     scan: scan,
     drain: drain,
     health: health,
     pendingConvs: pendingConvs,
     findConvItem: findConvItem,
     containsOutbound: containsOutbound,
+    outboundMatches: outboundMatches,
+    isSendTarget: isSendTarget,
+    armSend: armSend,
+    disarmSend: disarmSend,
     rescan: function () { state.list = null; state.listScannedAt = 0; return scan(); },
     conv: function () { return state.conv; },
     reset: function () {
